@@ -86,7 +86,7 @@ export function hasGlobalAccess(roleInfo) {
 // 回傳 { stores: [{ code, name }], brands: [{ id, name, codes }], nameByCode }
 export async function getAccessibleStores(roleInfo) {
   const { role, scopeIds } = roleInfo
-  let query = supabase.from('stores').select('store_name, location_id, group_id').order('id')
+  let query = supabase.from('stores').select('store_name, location_id, group_id, is_active').order('id')
   if (role === ROLES.GROUP_MANAGER)     query = query.in('business_group_id', scopeIds)
   else if (role === ROLES.AREA_MANAGER) query = query.in('area_id', scopeIds)
   else if (role === ROLES.STORE)        query = query.in('id', scopeIds)
@@ -100,10 +100,12 @@ export async function getAccessibleStores(roleInfo) {
   const byCode = new Map()
   for (const r of rows ?? []) {
     if (r.location_id && !byCode.has(r.location_id)) {
-      byCode.set(r.location_id, { code: r.location_id, name: r.store_name, groupId: r.group_id })
+      byCode.set(r.location_id, { code: r.location_id, name: r.store_name, groupId: r.group_id, active: r.is_active !== false })
     }
   }
-  const stores = [...byCode.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+  // 停用的門店排在最後
+  const stores = [...byCode.values()].sort((a, b) =>
+    a.active !== b.active ? (a.active ? -1 : 1) : (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 
   const brands = (brandRows ?? [])
     .map(b => ({ id: String(b.id), name: b.group_name, codes: stores.filter(s => s.groupId === b.id).map(s => s.code) }))

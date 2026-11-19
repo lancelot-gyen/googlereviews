@@ -51,7 +51,7 @@ export async function renderReviews(container, user, roleInfo, opts = {}) {
   const storeOptionsHtml = (brandId, selected) => {
     const list = brandId ? stores.filter(s => brandById[brandId].codes.includes(s.code)) : stores
     return `<option value="">全部門店</option>` +
-      list.map(s => `<option value="${esc(s.code)}" ${selected === s.code ? 'selected' : ''}>${esc(s.name)}</option>`).join('')
+      list.map(s => `<option value="${esc(s.code)}" ${selected === s.code ? 'selected' : ''}>${esc(s.name)}${s.active ? '' : '（停用）'}</option>`).join('')
   }
 
   // 麵包屑：從總覽點進來時顯示（含日期資訊）

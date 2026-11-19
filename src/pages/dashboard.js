@@ -19,7 +19,7 @@ export async function renderDashboard(container, user, roleInfo) {
   const storeOptionsHtml = brandId =>
     '<option value="">全部門店</option>' +
     (brandId ? stores.filter(s => brandById[brandId].codes.includes(s.code)) : stores)
-      .map(s => `<option value="${esc(s.code)}">${esc(s.name)}</option>`).join('')
+      .map(s => `<option value="${esc(s.code)}">${esc(s.name)}${s.active ? '' : '（停用）'}</option>`).join('')
 
   // 預設日期：近 30 天
   const today    = new Date()

@@ -60,7 +60,7 @@ async function stores(content) {
       supabase.from('areas').select('id, area_name'),
       supabase.from('business_groups').select('id, business_group_name'),
       supabase.from('stores').select(`
-        id, store_name, location_id, group_id, area_id, business_group_id,
+        id, store_name, location_id, group_id, area_id, business_group_id, is_active,
         google_group(id, group_name),
         areas(id, area_name),
         business_groups(id, business_group_name),
@@ -99,8 +99,9 @@ async function stores(content) {
         <th>門店名稱</th><th>門店代碼</th><th>品牌</th><th>區域</th><th>事業群</th><th>門店人員</th><th>操作</th>
       </tr></thead>
       <tbody>
-        ${rows.map(r => `<tr>
-          <td>${esc(r.store_name)}</td>
+        ${rows.map(r => `<tr${r.is_active === false ? ' style="color:var(--gray-600)"' : ''}>
+          <td>${esc(r.store_name)}${r.is_active === false
+            ? ' <span class="badge" style="background:var(--gray-100);color:var(--gray-800)">停用</span>' : ''}</td>
           <td style="font-size:12px">${codeCell(r.location_id, locByCode)}</td>
           <td>${esc(r.google_group?.group_name ?? '—')}</td>
           <td>${esc(r.areas?.area_name ?? '—')}</td>
@@ -175,6 +176,12 @@ function storeModal(row, { googleGroups, areaList, bgList, unregistered, locByCo
       </div>
     </div>
     <div class="form-group">
+      <label style="display:flex;align-items:center;gap:8px;font-size:14px">
+        <input type="checkbox" id="m-is-active" ${init.is_active === false ? '' : 'checked'} /> 營業中
+      </label>
+      <div style="font-size:12px;color:var(--gray-600);margin-top:4px">取消勾選即為停用：評論仍保留，篩選選單會排到最後並標示「停用」</div>
+    </div>
+    <div class="form-group">
       <label class="form-label">門店人員（可多人）</label>
       <div id="mgr-list" style="margin-bottom:8px"></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -196,6 +203,7 @@ function storeModal(row, { googleGroups, areaList, bgList, unregistered, locByCo
       group_id: document.getElementById('m-group-id').value || null,
       area_id: document.getElementById('m-area-id').value || null,
       business_group_id: document.getElementById('m-bg-id').value || null,
+      is_active: document.getElementById('m-is-active').checked,
     }
 
     let storeId = row?.id
