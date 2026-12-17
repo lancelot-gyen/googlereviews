@@ -28,6 +28,9 @@ export function renderLayout(user, roleInfo) {
           <div class="nav-item" data-page="dashboard">
             <span class="icon">📊</span> 數據總覽
           </div>
+          <div class="nav-item" data-page="analysis">
+            <span class="icon">🔍</span> 評論分析
+          </div>
           ${canAccessAdmin ? `
           <div class="nav-section">系統管理</div>
           <div class="nav-item" data-page="admin">
@@ -78,6 +81,9 @@ async function navigateTo(page, user, roleInfo, opts = {}) {
   } else if (page === 'dashboard') {
     const { renderDashboard } = await import('./dashboard.js')
     renderDashboard(main, user, roleInfo)
+  } else if (page === 'analysis') {
+    const { renderAnalysis } = await import('./analysis.js')
+    renderAnalysis(main, user, roleInfo)
   } else if (page === 'admin') {
     const { renderAdmin } = await import('./admin.js')
     renderAdmin(main, user, roleInfo)
