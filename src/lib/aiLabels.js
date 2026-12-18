@@ -1,0 +1,95 @@
+// 評論 AI 標籤：先查 ai_text_labels 快取，沒有的才送 /api/ai-labels 給 Gemini 歸納
+import { supabase } from './supabase.js'
+import { AI_LABEL_VERSION, AI_LABEL_BATCH, AI_LABEL_MAX_CHARS } from '../../shared/aiLabels.js'
+
+const CONCURRENCY = 4
+const LOOKUP_CHUNK = 100
+
+export const normalizeText = text => String(text ?? '').trim().slice(0, AI_LABEL_MAX_CHARS)
+
+async function sha256(text) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('')
+}
+
+export class AiLabelError extends Error {
+  constructor(message, code) { super(message); this.code = code }
+}
+
+// texts: string[]（已 normalizeText）→ Map(text → { pros, cons })
+// onProgress(done, total)：done 含快取命中的數量
+export async function labelTexts(texts, onProgress = () => {}) {
+  const unique = [...new Set(texts.filter(Boolean))]
+  const hashes = await Promise.all(unique.map(sha256))
+  const textByHash = new Map(unique.map((t, i) => [hashes[i], t]))
+  const result = new Map()
+
+  // 1. 快取
+  for (let i = 0; i < hashes.length; i += LOOKUP_CHUNK) {
+    const chunk = hashes.slice(i, i + LOOKUP_CHUNK)
+    const { data, error } = await supabase.from('ai_text_labels')
+      .select('text_hash, pros, cons')
+      .eq('prompt_version', AI_LABEL_VERSION)
+      .in('text_hash', chunk)
+    if (error) {
+      if (/ai_text_labels/.test(error.message)) throw new AiLabelError('資料庫尚未建立 AI 標籤表，請先執行 supabase_migration_v12.sql', 'NO_TABLE')
+      throw error
+    }
+    for (const r of data) result.set(textByHash.get(r.text_hash), { pros: r.pros ?? [], cons: r.cons ?? [] })
+  }
+
+  const total = unique.length
+  onProgress(result.size, total)
+
+  // 2. 沒有快取的送 AI
+  const pending = unique.filter(t => !result.has(t))
+  const batches = []
+  for (let i = 0; i < pending.length; i += AI_LABEL_BATCH) batches.push(pending.slice(i, i + AI_LABEL_BATCH))
+
+  let failed = 0
+  let fatal = null
+  const callApi = async batch => {
+    const r = await fetch('/api/ai-labels', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ texts: batch }),
+    })
+    const data = await r.json().catch(() => ({}))
+    if (!r.ok) {
+      if (data.code === 'NO_KEY') throw new AiLabelError('AI 服務尚未設定金鑰（Vercel 環境變數 GEMINI_API_KEY）', 'NO_KEY')
+      throw new Error(data.error || `HTTP ${r.status}`)
+    }
+    return data.results
+  }
+
+  let next = 0
+  const worker = async () => {
+    while (!fatal && next < batches.length) {
+      const batch = batches[next++]
+      let results = null
+      for (let attempt = 0; attempt < 2 && !results; attempt++) {
+        try { results = await callApi(batch) }
+        catch (e) { if (e instanceof AiLabelError) { fatal = e; return } }
+      }
+      if (!results) { failed += batch.length; continue }
+      results.forEach((r, i) => {
+        if (r.missing) failed++
+        else result.set(batch[i], { pros: r.pros, cons: r.cons })
+      })
+      onProgress(result.size, total)
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, batches.length) }, worker))
+  if (fatal) throw fatal
+
+  return { labels: result, failed, total }
+}
+
+// items: [{ ai: { pros, cons } }] → [{ word, count }]
+export function countLabels(items, kind) {
+  const counts = new Map()
+  for (const i of items) for (const w of i.ai?.[kind] ?? []) counts.set(w, (counts.get(w) ?? 0) + 1)
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([word, count]) => ({ word, count }))
+}

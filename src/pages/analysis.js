@@ -1,7 +1,8 @@
 import { supabase } from '../lib/supabase.js'
 import { getAccessibleStores, hasGlobalAccess } from '../lib/auth.js'
 import { toast } from '../lib/toast.js'
-import { countKeywords, storeNameStopWords, isMeaningfulText, extractTerms } from '../lib/textAnalysis.js'
+import { isMeaningfulText } from '../lib/textAnalysis.js'
+import { labelTexts, countLabels, normalizeText, AiLabelError } from '../lib/aiLabels.js'
 import { parseOcardFile, surveySentiment, SCORE_KEYS, SCORE_LABELS } from '../lib/ocardImport.js'
 
 const STAR_MAP  = { ONE: 1, TWO: 2, THREE: 3, FOUR: 4, FIVE: 5 }
@@ -103,9 +104,11 @@ export async function renderAnalysis(container, user, roleInfo) {
     const body = document.getElementById('analysis-body')
     body.innerHTML = '<div class="loading"><div class="spinner"></div> 分析中…</div>'
     try {
-      state = await loadData(scope, brandById, ocardMap, filters, roleInfo)
-      renderResult(body, state)
+      const current = await loadData(scope, brandById, ocardMap, filters, roleInfo)
+      state = current
+      renderResult(body, current)
       exportBtns.forEach(b => (b.disabled = false))
+      if (current.items.length) runAi(current, () => state === current)
     } catch (e) {
       body.innerHTML = `<div class="empty-state"><div class="icon">⚠️</div><p>載入失敗：${esc(e.message ?? e)}</p></div>`
     }
@@ -225,17 +228,19 @@ async function loadData(scope, brandById, ocardMap, filters, roleInfo) {
   }
   items.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0))
 
-  // 關鍵字：排除品牌與店名
-  const stop = storeNameStopWords([...new Set(items.map(i => i.storeName))])
-  const textsOf = sent => items.filter(i => i.sentiment === sent).map(i => [i.text, i.extra].filter(Boolean).join('\n'))
-  const keywords = { good: countKeywords(textsOf('good'), stop), bad: countKeywords(textsOf('bad'), stop) }
+  // 送 AI 歸納的文字：意見＋新品想法
+  for (const i of items) {
+    i.aiText = normalizeText([i.text, i.extra].filter(Boolean).join(' ／ '))
+    i.ai = null
+  }
 
   const scopeLabel = filters.store ? (nameByCode[filters.store] ?? filters.store)
     : filters.brand ? brandById[filters.brand].name : '全部門店'
 
   return {
-    filters: { ...filters }, scopeLabel, items, keywords, stop,
+    filters: { ...filters }, scopeLabel, items,
     surveyAvailable: ocardStores.length > 0,
+    ai: { status: 'pending', done: 0, total: 0, failed: 0, error: '' },
   }
 }
 
@@ -283,7 +288,7 @@ function summarize(items, threshold) {
 }
 
 function renderResult(body, state) {
-  const { filters, items, keywords, scopeLabel } = state
+  const { filters, items, scopeLabel } = state
   const sum = summarize(items, filters.threshold)
   state.summary = sum
   const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0)
@@ -401,17 +406,7 @@ function renderResult(body, state) {
       </div>` : ''}
     </div>
 
-    <div class="analysis-grid two">
-      ${['good', 'bad'].map(sent => `
-      <div class="analysis-card">
-        <div class="analysis-card-title">${sent === 'good' ? '👍 好評關鍵字' : '👎 差評關鍵字'}</div>
-        ${keywords[sent].length ? `
-          <canvas class="wordcloud" id="wc-${sent}"></canvas>
-          <div class="kw-chips">
-            ${keywords[sent].slice(0, 20).map(k => `<button class="kw-chip kw-${sent}" data-sent="${sent}" data-word="${esc(k.word)}">${esc(k.word)} <b>${k.count}</b></button>`).join('')}
-          </div>` : '<div class="empty-state"><p>文字內容不足，無法產生文字雲</p></div>'}
-      </div>`).join('')}
-    </div>
+    <div class="analysis-grid three" id="ai-clouds">${cloudsHtml(state)}</div>
 
     ${storeRows.length > 1 ? `
     <div class="table-wrap analysis-section">
@@ -430,7 +425,6 @@ function renderResult(body, state) {
     <div class="print-only print-note">完整內容明細請下載 Excel。</div>
   `
 
-  drawClouds(state)
   setupList(state)
 }
 
@@ -439,46 +433,96 @@ function avgOf(scoreStats) {
   return v.length ? v.reduce((a, x) => a + x.avg * x.n, 0) / v.reduce((a, x) => a + x.n, 0) : 0
 }
 
-async function drawClouds(state) {
-  const { default: WordCloud } = await import('wordcloud')
-  if (!WordCloud.isSupported) return
-  const palettes = {
-    good: ['#1E7E34', '#2E9E4A', '#D4621A', '#C48820', '#4D3D33'],
-    bad:  ['#D93025', '#AA4C10', '#C07000', '#6E5A4E', '#8B1A12'],
+// ══════════════════════════════════════
+//  AI 關鍵字
+// ══════════════════════════════════════
+const CLOUDS = [
+  { id: 'good-pros', sent: 'good', kind: 'pros', icon: '👍', title: '好評亮點',           hint: '好評中顧客肯定的點' },
+  { id: 'bad-cons',  sent: 'bad',  kind: 'cons', icon: '👎', title: '差評問題',           hint: '差評中顧客不滿的點' },
+  { id: 'good-cons', sent: 'good', kind: 'cons', icon: '💡', title: '好評顧客的改善建議', hint: '給好評、但仍提出的建議' },
+]
+const CLOUD_MAX = 40
+
+function cloudLists(state) {
+  const out = {}
+  for (const c of CLOUDS) out[c.id] = countLabels(state.items.filter(i => i.sentiment === c.sent), c.kind)
+  return out
+}
+
+function cloudsHtml(state) {
+  const ai = state.ai
+  if (ai.status === 'error') {
+    return `<div class="analysis-card ai-span"><div class="analysis-card-title">🤖 AI 關鍵字</div>
+      <div class="empty-state"><div class="icon">⚠️</div><p>${esc(ai.error)}</p></div></div>`
   }
-  for (const sent of ['good', 'bad']) {
-    const canvas = document.getElementById('wc-' + sent)
-    const list = state.keywords[sent].slice(0, 80)
-    if (!canvas || !list.length) continue
-    const w = canvas.parentElement.clientWidth - 32
-    canvas.width = Math.max(300, w) * 2
-    canvas.height = 300 * 2
-    canvas.style.width = Math.max(300, w) + 'px'
-    canvas.style.height = '300px'
-    const max = list[0].count
-    const pal = palettes[sent]
-    WordCloud(canvas, {
-      list: list.map(k => [k.word, 22 + 90 * Math.sqrt(k.count / max)]),
-      weightFactor: 1,
-      fontFamily: '"PingFang TC", "Noto Sans TC", "Microsoft JhengHei", sans-serif',
-      fontWeight: '600',
-      color: (word, weight) => pal[Math.floor(weight * 7) % pal.length],
-      rotateRatio: 0,
-      gridSize: 10,
-      shrinkToFit: true,
-      backgroundColor: 'rgba(0,0,0,0)',
+  if (ai.status !== 'done') {
+    const pct = ai.total ? Math.round((ai.done / ai.total) * 100) : 0
+    return `<div class="analysis-card ai-span"><div class="analysis-card-title">🤖 AI 關鍵字</div>
+      <div class="ai-progress">
+        <div class="spinner"></div>
+        <div>AI 正在閱讀並歸納 ${ai.total ? `${ai.total.toLocaleString()} 則內容（${ai.done.toLocaleString()} 則完成）` : '內容'}…<br>
+          <span class="text-muted fs-sm">第一次分析較久；已歸納過的內容會存起來，下次直接讀取。</span></div>
+      </div>
+      <div class="ai-progress-bar"><div style="width:${pct}%"></div></div></div>`
+  }
+  const lists = cloudLists(state)
+  return CLOUDS.map(c => {
+    const list = lists[c.id].slice(0, CLOUD_MAX)
+    return `
+    <div class="analysis-card">
+      <div class="analysis-card-title">${c.icon} ${c.title} <span class="ai-hint">${c.hint}・數字為則數</span></div>
+      ${list.length ? `<div class="ai-cloud ai-${c.sent}-${c.kind}">${cloudWords(list, c)}</div>`
+        : '<div class="empty-state"><p>沒有相關內容</p></div>'}
+    </div>`
+  }).join('') + (ai.failed ? `<div class="ai-span text-muted fs-sm">有 ${ai.failed.toLocaleString()} 則 AI 未能歸納，重新按「分析」會再試一次。</div>` : '')
+}
+
+// 大的放中間，往兩側遞減
+function cloudWords(list, c) {
+  const max = Math.sqrt(list[0].count), min = Math.sqrt(list[list.length - 1].count)
+  const ordered = []
+  list.forEach((k, idx) => (idx % 2 ? ordered.push(k) : ordered.unshift(k)))
+  return ordered.map(k => {
+    const r = max > min ? (Math.sqrt(k.count) - min) / (max - min) : 1
+    return `<button class="ai-word${r > 0.35 ? ' strong' : ''}" style="font-size:${Math.round(13 + r * 23)}px;opacity:${(0.6 + 0.4 * r).toFixed(2)}"
+      data-sent="${c.sent}" data-kind="${c.kind}" data-word="${esc(k.word)}" title="${esc(k.word)}：${k.count} 則">${esc(k.word)}<sup>${k.count}</sup></button>`
+  }).join('')
+}
+
+async function runAi(state, isCurrent) {
+  const withText = state.items.filter(i => i.aiText)
+  state.ai.total = new Set(withText.map(i => i.aiText)).size
+  const refresh = () => {
+    if (!isCurrent()) return
+    const el = document.getElementById('ai-clouds')
+    if (el) el.innerHTML = cloudsHtml(state)
+  }
+  refresh()
+  try {
+    const { labels, failed } = await labelTexts(withText.map(i => i.aiText), (done, total) => {
+      state.ai.done = done
+      state.ai.total = total
+      refresh()
     })
+    for (const i of withText) i.ai = labels.get(i.aiText) ?? null
+    state.ai.failed = failed
+    state.ai.status = 'done'
+  } catch (e) {
+    state.ai.status = 'error'
+    state.ai.error = e instanceof AiLabelError ? e.message : `AI 歸納失敗：${e.message ?? e}`
   }
+  refresh()
+  if (isCurrent()) state.refreshList?.()
 }
 
 function setupList(state) {
   const wrap = document.getElementById('content-list')
-  const view = { sent: 'bad', word: '', textOnly: true, page: 1 }
+  const view = { sent: 'bad', label: null, textOnly: true, page: 1 }   // label: { kind, word }
 
   const render = () => {
     let rows = state.items.filter(i => i.sentiment === view.sent)
     if (view.textOnly) rows = rows.filter(i => i.text || i.extra)
-    if (view.word) rows = rows.filter(i => extractTerms([i.text, i.extra].join('\n'), state.stop).has(view.word))
+    if (view.label) rows = rows.filter(i => i.ai?.[view.label.kind]?.includes(view.label.word))
     const pages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE))
     view.page = Math.min(view.page, pages)
     const pageRows = rows.slice((view.page - 1) * PAGE_SIZE, view.page * PAGE_SIZE)
@@ -491,7 +535,7 @@ function setupList(state) {
           <button class="tab-btn ${view.sent === 'good' ? 'active' : ''}" data-sent="good">👍 好評（${goodN.toLocaleString()}）</button>
         </div>
         <div class="d-flex gap-2 align-center">
-          ${view.word ? `<span class="chip">關鍵字：${esc(view.word)} <button class="chip-remove" id="kw-clear">✕</button></span>` : ''}
+          ${view.label ? `<span class="chip">${view.label.kind === 'pros' ? '👍' : '👎'} ${esc(view.label.word)} <button class="chip-remove" id="kw-clear">✕</button></span>` : ''}
           <label class="analysis-check"><input type="checkbox" id="text-only" ${view.textOnly ? 'checked' : ''}/> 只顯示有文字的內容</label>
           <span class="text-muted fs-sm">${rows.length.toLocaleString()} 筆</span>
         </div>
@@ -505,8 +549,11 @@ function setupList(state) {
             <td class="fs-sm">${esc(String(i.date).slice(0, 10))}</td>
             <td class="fs-sm">${esc(i.storeName)}</td>
             <td>${i.stars ? `<span class="stars-sm">${'★'.repeat(i.stars)}${'☆'.repeat(5 - i.stars)}</span>` : scoreHtml(i.scores, state.filters.threshold)}</td>
-            <td class="analysis-text">${i.text ? highlight(i.text, view.word) : '<span class="text-muted">（無文字）</span>'}
-              ${i.extra ? `<div class="analysis-extra">新品想法：${highlight(i.extra, view.word)}</div>` : ''}</td>
+            <td class="analysis-text">${i.text ? esc(i.text) : '<span class="text-muted">（無文字）</span>'}
+              ${i.extra ? `<div class="analysis-extra">新品想法：${esc(i.extra)}</div>` : ''}
+              ${i.ai && (i.ai.pros.length || i.ai.cons.length) ? `<div class="ai-tags">${
+                i.ai.pros.map(w => `<span class="ai-tag pros">${esc(w)}</span>`).join('') +
+                i.ai.cons.map(w => `<span class="ai-tag cons">${esc(w)}</span>`).join('')}</div>` : ''}</td>
           </tr>`).join('')}
         </tbody>
       </table>
@@ -519,31 +566,28 @@ function setupList(state) {
     `
     wrap.querySelectorAll('.tab-btn[data-sent]').forEach(b => b.addEventListener('click', () => { view.sent = b.dataset.sent; view.page = 1; render() }))
     wrap.querySelector('#text-only')?.addEventListener('change', e => { view.textOnly = e.target.checked; view.page = 1; render() })
-    wrap.querySelector('#kw-clear')?.addEventListener('click', () => { view.word = ''; view.page = 1; render() })
+    wrap.querySelector('#kw-clear')?.addEventListener('click', () => { view.label = null; view.page = 1; render() })
     wrap.querySelectorAll('.page-btn[data-pg]').forEach(b => b.addEventListener('click', () => { view.page = Number(b.dataset.pg); render() }))
   }
 
-  document.querySelectorAll('.kw-chip').forEach(chip => chip.addEventListener('click', () => {
-    view.sent = chip.dataset.sent
-    view.word = chip.dataset.word
+  // 文字雲會在 AI 完成後重畫，用事件委派
+  document.getElementById('ai-clouds')?.addEventListener('click', e => {
+    const btn = e.target.closest('.ai-word')
+    if (!btn) return
+    view.sent = btn.dataset.sent
+    view.label = { kind: btn.dataset.kind, word: btn.dataset.word }
     view.page = 1
     render()
     wrap.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  }))
+  })
 
+  state.refreshList = render
   render()
 }
 
 function scoreHtml(scores, t) {
   return `<div class="score-mini">${SCORE_KEYS.map(k => scores[k] == null ? ''
     : `<span class="${scores[k] < t ? 'low' : ''}" title="${SCORE_LABELS[k]}">${SCORE_LABELS[k].slice(0, 2)} ${scores[k]}</span>`).join('')}</div>`
-}
-
-function highlight(text, word) {
-  const t = esc(text)
-  if (!word) return t
-  const w = esc(word)
-  return t.split(w).join(`<mark>${w}</mark>`)
 }
 
 // ══════════════════════════════════════
@@ -556,7 +600,7 @@ function fileBase(state) {
 
 async function exportExcel(state) {
   const XLSX = await import('xlsx')
-  const { filters: f, summary: s, items, keywords } = state
+  const { filters: f, summary: s, items } = state
   const wb = XLSX.utils.book_new()
   const pct = (a, b) => (b ? Math.round((a / b) * 1000) / 10 : 0)
 
@@ -596,14 +640,21 @@ async function exportExcel(state) {
   ws2['!cols'] = [{ wch: 40 }, { wch: 12 }, { wch: 12 }, { wch: 8 }, { wch: 8 }, { wch: 12 }]
   XLSX.utils.book_append_sheet(wb, ws2, '各門店')
 
-  const kwRows = [['排名', '好評關鍵字', '出現則數', '', '差評關鍵字', '出現則數']]
-  const n = Math.max(keywords.good.length, keywords.bad.length)
-  for (let i = 0; i < n; i++) {
-    const g = keywords.good[i], b = keywords.bad[i]
-    kwRows.push([i + 1, g?.word ?? '', g?.count ?? '', '', b?.word ?? '', b?.count ?? ''])
+  const lists = state.ai.status === 'done' ? cloudLists(state) : null
+  const kwRows = [['排名', ...CLOUDS.flatMap((c, idx) => [...(idx ? [''] : []), c.title, '則數'])]]
+  if (lists) {
+    const n = Math.max(...CLOUDS.map(c => lists[c.id].length))
+    for (let i = 0; i < n; i++) {
+      kwRows.push([i + 1, ...CLOUDS.flatMap((c, idx) => {
+        const k = lists[c.id][i]
+        return [...(idx ? [''] : []), k?.word ?? '', k?.count ?? '']
+      })])
+    }
+  } else {
+    kwRows.push(['', state.ai.status === 'error' ? state.ai.error : 'AI 歸納尚未完成，請等文字雲出現後再下載'])
   }
   const ws3 = XLSX.utils.aoa_to_sheet(kwRows)
-  ws3['!cols'] = [{ wch: 6 }, { wch: 16 }, { wch: 10 }, { wch: 3 }, { wch: 16 }, { wch: 10 }]
+  ws3['!cols'] = [{ wch: 6 }, { wch: 18 }, { wch: 8 }, { wch: 3 }, { wch: 18 }, { wch: 8 }, { wch: 3 }, { wch: 20 }, { wch: 8 }]
   XLSX.utils.book_append_sheet(wb, ws3, '關鍵字')
 
   const detail = items.map(i => ({
@@ -615,9 +666,11 @@ async function exportExcel(state) {
     ...Object.fromEntries(SCORE_KEYS.map(k => [SCORE_LABELS[k], i.scores?.[k] ?? ''])),
     內容: i.text,
     新品想法: i.extra,
+    AI肯定: i.ai?.pros.join('、') ?? '',
+    AI問題: i.ai?.cons.join('、') ?? '',
   }))
   const ws4 = XLSX.utils.json_to_sheet(detail)
-  ws4['!cols'] = [{ wch: 11 }, { wch: 6 }, { wch: 17 }, { wch: 36 }, { wch: 5 }, { wch: 5 }, { wch: 5 }, { wch: 5 }, { wch: 8 }, { wch: 5 }, { wch: 80 }, { wch: 40 }]
+  ws4['!cols'] = [{ wch: 11 }, { wch: 6 }, { wch: 17 }, { wch: 36 }, { wch: 5 }, { wch: 5 }, { wch: 5 }, { wch: 5 }, { wch: 8 }, { wch: 5 }, { wch: 80 }, { wch: 40 }, { wch: 30 }, { wch: 30 }]
   ws4['!autofilter'] = { ref: ws4['!ref'] }
   XLSX.utils.book_append_sheet(wb, ws4, '明細')
 
