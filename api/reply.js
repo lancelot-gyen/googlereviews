@@ -1,16 +1,38 @@
 // Vercel Serverless Function
 // POST /api/reply
-// Body: { reviewId, replyText, userEmail }
+// Header: Authorization: Bearer <Supabase access_token>
+// Body: { reviewId, replyText }
+// 只有登入、開啟「Google 回覆」且看得到該則評論（RLS）的帳號才能回覆
+import { requireUser, getUserRole, sbFetch } from '../shared/serverAuth.js'
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') {
     return res.status(405).json({ error: 'Method Not Allowed' })
   }
 
-  const { reviewId, replyText, userEmail } = req.body ?? {}
+  const user = await requireUser(req, res)
+  if (!user) return
 
-  if (!reviewId || !replyText) {
+  const { reviewId, replyText } = req.body ?? {}
+
+  if (!reviewId || !replyText || typeof reviewId !== 'string' || typeof replyText !== 'string') {
     return res.status(400).json({ error: '缺少必要參數：reviewId 或 replyText' })
+  }
+  if (replyText.length > 4000) {
+    return res.status(400).json({ error: '回覆內容過長' })
+  }
+
+  const role = await getUserRole(user)
+  const canReply = role && (role.can_reply ?? role.role === 'super_admin')
+  if (!canReply) {
+    return res.status(403).json({ error: '此帳號沒有 Google 回覆權限' })
+  }
+
+  // 以呼叫者身分查評論：不在可見範圍內的評論查不到
+  const seen = await sbFetch(user, `google_reviews?select=review_id&review_id=eq.${encodeURIComponent(reviewId)}&limit=1`)
+  const seenRows = seen.ok ? await seen.json() : []
+  if (!seenRows.length) {
+    return res.status(403).json({ error: '找不到這則評論，或不在你的可見範圍內' })
   }
 
   // review_id 格式：accounts/{accountId}/locations/{locationId}/reviews/{reviewId}

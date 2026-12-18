@@ -6,6 +6,7 @@
 
 import { createHash } from 'node:crypto'
 import { AI_LABEL_VERSION, AI_LABEL_BATCH, AI_LABEL_MAX_CHARS, aiLabelKey } from '../shared/aiLabels.js'
+import { requireUser, sbFetch } from '../shared/serverAuth.js'
 
 const PROMPT = `你是餐飲品牌的顧客意見分析助手。以下是同一品牌顧客的 Google 評論或問卷意見（「品牌」為餐廳品牌；「內容」為 JSON 陣列，i 為編號，t 為內容）。
 請逐則歸納「顧客肯定的點」(p) 與「顧客不滿或建議改善的點」(c)。
@@ -76,9 +77,11 @@ async function callGemini(apiKey, model, brand, texts, withThinking) {
 export default async function handler(req, res) {
   if (req.method !== 'POST') return res.status(405).json({ error: 'Method Not Allowed' })
 
-  // 只接受本站頁面呼叫
+  // 只接受本站頁面、且已用公司帳號登入的呼叫（避免 Gemini 額度被盜用）
   const origin = req.headers.origin
   if (origin && new URL(origin).host !== req.headers.host) return res.status(403).json({ error: 'Forbidden' })
+  const user = await requireUser(req, res)
+  if (!user) return
 
   const apiKey = process.env.GEMINI_API_KEY
   const model  = process.env.GEMINI_MODEL || 'gemini-3.6-flash'
@@ -125,16 +128,11 @@ export default async function handler(req, res) {
   const rows = results.filter(r => !r.missing).map(r => ({
     text_hash: r.hash, prompt_version: AI_LABEL_VERSION, pros: r.pros, cons: r.cons, model,
   }))
-  const sbUrl = process.env.VITE_SUPABASE_URL
-  const sbKey = process.env.VITE_SUPABASE_ANON_KEY
-  if (rows.length && sbUrl && sbKey) {
+  if (rows.length) {
     try {
-      await fetch(`${sbUrl}/rest/v1/ai_text_labels?on_conflict=text_hash,prompt_version`, {
+      await sbFetch(user, 'ai_text_labels?on_conflict=text_hash,prompt_version', {
         method: 'POST',
-        headers: {
-          apikey: sbKey, Authorization: `Bearer ${sbKey}`, 'Content-Type': 'application/json',
-          Prefer: 'resolution=merge-duplicates,return=minimal',
-        },
+        headers: { Prefer: 'resolution=merge-duplicates,return=minimal' },
         body: JSON.stringify(rows),
       })
     } catch { /* 快取失敗不影響結果 */ }

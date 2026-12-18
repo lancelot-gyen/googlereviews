@@ -1,3 +1,4 @@
+import { apiPost } from '../lib/api.js'
 import { supabase } from '../lib/supabase.js'
 import { getAccessibleStores, hasGlobalAccess } from '../lib/auth.js'
 import { toast } from '../lib/toast.js'
@@ -470,15 +471,7 @@ export async function renderReviews(container, user, roleInfo, opts = {}) {
 
       try {
         // 呼叫 Vercel Serverless 送出 Google 回覆
-        const res = await fetch('/api/reply', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            reviewId:  review.review_id,
-            replyText,
-            userEmail,
-          }),
-        })
+        const res = await apiPost('/api/reply', { reviewId: review.review_id, replyText })
 
         const result = await res.json()
 

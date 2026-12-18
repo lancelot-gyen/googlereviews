@@ -1,4 +1,5 @@
 // 評論 AI 標籤：先查 ai_text_labels 快取，沒有的才送 /api/ai-labels 給 Gemini 歸納
+import { apiPost } from './api.js'
 import { supabase } from './supabase.js'
 import { AI_LABEL_VERSION, AI_LABEL_BATCH, AI_LABEL_MAX_CHARS, aiLabelKey } from '../../shared/aiLabels.js'
 import { normalizeLabels } from './labelNormalize.js'
@@ -64,13 +65,10 @@ export async function labelTexts(entries, onProgress = () => {}) {
   let failed = 0
   let fatal = null
   const callApi = async batch => {
-    const r = await fetch('/api/ai-labels', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ brand: byKey.get(batch[0]).brand, texts: batch.map(k => byKey.get(k).text) }),
-    })
+    const r = await apiPost('/api/ai-labels', { brand: byKey.get(batch[0]).brand, texts: batch.map(k => byKey.get(k).text) })
     const data = await r.json().catch(() => ({}))
     if (!r.ok) {
+      if (data.code === 'UNAUTHORIZED') throw new AiLabelError('登入已過期，請重新整理頁面後再試', 'UNAUTHORIZED')
       if (data.code === 'NO_KEY') throw new AiLabelError('AI 服務尚未設定金鑰（Vercel 環境變數 GEMINI_API_KEY）', 'NO_KEY')
       throw new Error(data.error || `HTTP ${r.status}`)
     }

@@ -1,3 +1,4 @@
+import { apiPost } from '../lib/api.js'
 import { supabase } from '../lib/supabase.js'
 import { ROLES, ROLE_LABELS, isAllowedEmail, ALLOWED_DOMAIN } from '../lib/auth.js'
 import { loadScopeData, expandScopes, saveUserScopes } from '../lib/scope.js'
@@ -630,7 +631,7 @@ async function importReviews(content) {
     resultEl.innerHTML = ''
 
     try {
-      const res = await fetch('/api/import-reviews', { method: 'POST' })
+      const res = await apiPost('/api/import-reviews')
       const result = await res.json()
       if (!res.ok) throw new Error(result.error ?? `HTTP ${res.status}`)
 

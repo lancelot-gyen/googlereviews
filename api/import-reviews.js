@@ -3,6 +3,8 @@
 // 從「Google評論」Google Sheet 匯入評論至 Supabase google_reviews
 // 相同 review_id（資料庫已存在）自動跳過
 
+import { requireUser, getUserRole, sbFetch } from '../shared/serverAuth.js'
+
 const SHEET_ID  = '1O_VO757PAt7NDWbhNMAL7_b4WxkICJqH4KuKXND2S2U'
 const SHEET_GID = '0'
 
@@ -60,10 +62,11 @@ export default async function handler(req, res) {
     return res.status(405).json({ error: 'Method Not Allowed' })
   }
 
-  const supabaseUrl = process.env.VITE_SUPABASE_URL
-  const supabaseKey = process.env.VITE_SUPABASE_ANON_KEY
-  if (!supabaseUrl || !supabaseKey) {
-    return res.status(500).json({ error: '伺服器未設定 Supabase 環境變數' })
+  const user = await requireUser(req, res)
+  if (!user) return
+  const role = await getUserRole(user)
+  if (!role || !['super_admin', 'headquarters'].includes(role.role)) {
+    return res.status(403).json({ error: '只有最高管理員與總部可以匯入評論' })
   }
 
   // Step 1：抓取 Google Sheet CSV
@@ -121,19 +124,11 @@ export default async function handler(req, res) {
   try {
     for (let i = 0; i < records.length; i += BATCH_SIZE) {
       const batch = records.slice(i, i + BATCH_SIZE)
-      const upsertRes = await fetch(
-        `${supabaseUrl}/rest/v1/google_reviews?on_conflict=review_id&select=review_id`,
-        {
-          method: 'POST',
-          headers: {
-            'apikey':        supabaseKey,
-            'Authorization': `Bearer ${supabaseKey}`,
-            'Content-Type':  'application/json',
-            'Prefer':        'resolution=ignore-duplicates,return=representation',
-          },
-          body: JSON.stringify(batch),
-        }
-      )
+      const upsertRes = await sbFetch(user, 'google_reviews?on_conflict=review_id&select=review_id', {
+        method: 'POST',
+        headers: { 'Prefer': 'resolution=ignore-duplicates,return=representation' },
+        body: JSON.stringify(batch),
+      })
       if (!upsertRes.ok) {
         let detail = {}
         try { detail = await upsertRes.json() } catch {}
