@@ -1,6 +1,7 @@
 // 評論 AI 標籤：先查 ai_text_labels 快取，沒有的才送 /api/ai-labels 給 Gemini 歸納
 import { supabase } from './supabase.js'
-import { AI_LABEL_VERSION, AI_LABEL_BATCH, AI_LABEL_MAX_CHARS } from '../../shared/aiLabels.js'
+import { AI_LABEL_VERSION, AI_LABEL_BATCH, AI_LABEL_MAX_CHARS, aiLabelKey } from '../../shared/aiLabels.js'
+import { normalizeLabels } from './labelNormalize.js'
 
 const CONCURRENCY = 4
 const LOOKUP_CHUNK = 100
@@ -16,12 +17,14 @@ export class AiLabelError extends Error {
   constructor(message, code) { super(message); this.code = code }
 }
 
-// texts: string[]（已 normalizeText）→ Map(text → { pros, cons })
-// onProgress(done, total)：done 含快取命中的數量
-export async function labelTexts(texts, onProgress = () => {}) {
-  const unique = [...new Set(texts.filter(Boolean))]
-  const hashes = await Promise.all(unique.map(sha256))
-  const textByHash = new Map(unique.map((t, i) => [hashes[i], t]))
+// entries: [{ brand, text }]（text 已 normalizeText）→ { labels: Map(aiLabelKey → { pros, cons }), failed, total }
+// 回傳的標籤已做同義詞合併；onProgress(done, total)：done 含快取命中的數量
+export async function labelTexts(entries, onProgress = () => {}) {
+  const byKey = new Map()
+  for (const e of entries) if (e.text) byKey.set(aiLabelKey(e.brand, e.text), { brand: e.brand ?? '', text: e.text })
+  const keys = [...byKey.keys()]
+  const hashes = await Promise.all(keys.map(sha256))
+  const keyByHash = new Map(keys.map((k, i) => [hashes[i], k]))
   const result = new Map()
 
   // 1. 快取
@@ -35,16 +38,23 @@ export async function labelTexts(texts, onProgress = () => {}) {
       if (/ai_text_labels/.test(error.message)) throw new AiLabelError('資料庫尚未建立 AI 標籤表，請先執行 supabase_migration_v12.sql', 'NO_TABLE')
       throw error
     }
-    for (const r of data) result.set(textByHash.get(r.text_hash), { pros: r.pros ?? [], cons: r.cons ?? [] })
+    for (const r of data) result.set(keyByHash.get(r.text_hash), normalizeLabels(r))
   }
 
-  const total = unique.length
+  const total = keys.length
   onProgress(result.size, total)
 
-  // 2. 沒有快取的送 AI
-  const pending = unique.filter(t => !result.has(t))
+  // 2. 沒有快取的送 AI（同一批只放同一品牌）
+  const pendingByBrand = new Map()
+  for (const k of keys) {
+    if (result.has(k)) continue
+    const { brand } = byKey.get(k)
+    if (!pendingByBrand.has(brand)) pendingByBrand.set(brand, [])
+    pendingByBrand.get(brand).push(k)
+  }
   const batches = []
-  for (let i = 0; i < pending.length; i += AI_LABEL_BATCH) batches.push(pending.slice(i, i + AI_LABEL_BATCH))
+  for (const list of pendingByBrand.values())
+    for (let i = 0; i < list.length; i += AI_LABEL_BATCH) batches.push(list.slice(i, i + AI_LABEL_BATCH))
 
   let failed = 0
   let fatal = null
@@ -52,7 +62,7 @@ export async function labelTexts(texts, onProgress = () => {}) {
     const r = await fetch('/api/ai-labels', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ texts: batch }),
+      body: JSON.stringify({ brand: byKey.get(batch[0]).brand, texts: batch.map(k => byKey.get(k).text) }),
     })
     const data = await r.json().catch(() => ({}))
     if (!r.ok) {
@@ -74,7 +84,7 @@ export async function labelTexts(texts, onProgress = () => {}) {
       if (!results) { failed += batch.length; continue }
       results.forEach((r, i) => {
         if (r.missing) failed++
-        else result.set(batch[i], { pros: r.pros, cons: r.cons })
+        else result.set(batch[i], normalizeLabels(r))
       })
       onProgress(result.size, total)
     }

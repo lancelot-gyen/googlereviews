@@ -3,6 +3,7 @@ import { getAccessibleStores, hasGlobalAccess } from '../lib/auth.js'
 import { toast } from '../lib/toast.js'
 import { isMeaningfulText } from '../lib/textAnalysis.js'
 import { labelTexts, countLabels, normalizeText, AiLabelError } from '../lib/aiLabels.js'
+import { aiLabelKey } from '../../shared/aiLabels.js'
 import { parseOcardFile, surveySentiment, SCORE_KEYS, SCORE_LABELS } from '../lib/ocardImport.js'
 
 const STAR_MAP  = { ONE: 1, TWO: 2, THREE: 3, FOUR: 4, FIVE: 5 }
@@ -228,9 +229,13 @@ async function loadData(scope, brandById, ocardMap, filters, roleInfo) {
   }
   items.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0))
 
-  // 送 AI 歸納的文字：意見＋新品想法
+  // 送 AI 歸納的文字：意見＋新品想法；附上品牌讓 AI 判斷主餐
+  const brandNameByCode = {}
+  for (const b of scope.brands) for (const c of b.codes) brandNameByCode[c] ??= b.name
   for (const i of items) {
     i.aiText = normalizeText([i.text, i.extra].filter(Boolean).join(' ／ '))
+    i.aiKey = i.aiText ? aiLabelKey(brandNameByCode[i.code] ?? '', i.aiText) : ''
+    i.aiBrand = brandNameByCode[i.code] ?? ''
     i.ai = null
   }
 
@@ -490,8 +495,8 @@ function cloudWords(list, c) {
 }
 
 async function runAi(state, isCurrent) {
-  const withText = state.items.filter(i => i.aiText)
-  state.ai.total = new Set(withText.map(i => i.aiText)).size
+  const withText = state.items.filter(i => i.aiKey)
+  state.ai.total = new Set(withText.map(i => i.aiKey)).size
   const refresh = () => {
     if (!isCurrent()) return
     const el = document.getElementById('ai-clouds')
@@ -499,12 +504,12 @@ async function runAi(state, isCurrent) {
   }
   refresh()
   try {
-    const { labels, failed } = await labelTexts(withText.map(i => i.aiText), (done, total) => {
+    const { labels, failed } = await labelTexts(withText.map(i => ({ brand: i.aiBrand, text: i.aiText })), (done, total) => {
       state.ai.done = done
       state.ai.total = total
       refresh()
     })
-    for (const i of withText) i.ai = labels.get(i.aiText) ?? null
+    for (const i of withText) i.ai = labels.get(i.aiKey) ?? null
     state.ai.failed = failed
     state.ai.status = 'done'
   } catch (e) {
