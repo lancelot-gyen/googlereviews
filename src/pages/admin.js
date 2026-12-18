@@ -1,5 +1,6 @@
 import { supabase } from '../lib/supabase.js'
-import { ROLES } from '../lib/auth.js'
+import { ROLES, ROLE_LABELS } from '../lib/auth.js'
+import { loadScopeData, expandScopes, saveUserScopes } from '../lib/scope.js'
 import { toast } from '../lib/toast.js'
 
 export function renderAdmin(container, user, roleInfo) {
@@ -56,20 +57,22 @@ async function loadTab(tab) {
 async function stores(content) {
   const [{ data: googleGroups }, { data: areaList }, { data: bgList }, { data: rows, error }, { data: locations }] =
     await Promise.all([
-      supabase.from('google_group').select('id, group_name'),
+      supabase.from('google_group').select('id, group_name, business_group_id'),
       supabase.from('areas').select('id, area_name'),
       supabase.from('business_groups').select('id, business_group_name'),
       supabase.from('stores').select(`
-        id, store_name, location_id, group_id, area_id, business_group_id, is_active,
-        google_group(id, group_name),
-        areas(id, area_name),
-        business_groups(id, business_group_name),
-        store_members(id, name, email)
+        id, store_name, location_id, group_id, area_id, is_active, prev_store_id,
+        google_group(id, group_name, business_group_id),
+        areas(id, area_name)
       `).order('id'),
       supabase.from('review_locations').select('location_id, latest_name, review_count'),
     ])
 
   if (error) { content.innerHTML = errHtml(error); return }
+
+  const bgName = Object.fromEntries((bgList ?? []).map(b => [b.id, b.business_group_name]))
+  const byId   = Object.fromEntries(rows.map(r => [r.id, r]))
+  const replacedBy = Object.fromEntries(rows.filter(r => r.prev_store_id).map(r => [r.prev_store_id, r]))
 
   // 評論中出現、但還沒有門店使用其代碼的 Google 門店
   const locByCode    = Object.fromEntries((locations ?? []).map(l => [l.location_id, l]))
@@ -89,6 +92,13 @@ async function stores(content) {
         </div>`).join('')}
     </div>` : ''
 
+  const note = r => {
+    const parts = []
+    if (r.prev_store_id && byId[r.prev_store_id]) parts.push(`換碼前：代碼 ${esc(byId[r.prev_store_id].location_id ?? '—')}`)
+    if (replacedBy[r.id]) parts.push(`已換碼為 ${esc(replacedBy[r.id].location_id ?? '—')}`)
+    return parts.length ? `<div style="font-size:12px;color:var(--gray-600)">${parts.join('・')}</div>` : ''
+  }
+
   content.innerHTML = `
     ${unregisteredHtml}
     <div style="display:flex;justify-content:flex-end;margin-bottom:12px">
@@ -96,29 +106,26 @@ async function stores(content) {
     </div>
     <div class="table-wrap"><div class="table-scroll"><table>
       <thead><tr>
-        <th>門店名稱</th><th>門店代碼</th><th>品牌</th><th>區域</th><th>事業群</th><th>門店人員</th><th>操作</th>
+        <th>門店名稱</th><th>門店代碼</th><th>品牌</th><th>事業群</th><th>區域</th><th>操作</th>
       </tr></thead>
       <tbody>
         ${rows.map(r => `<tr${r.is_active === false ? ' style="color:var(--gray-600)"' : ''}>
           <td>${esc(r.store_name)}${r.is_active === false
-            ? ' <span class="badge" style="background:var(--gray-100);color:var(--gray-800)">停用</span>' : ''}</td>
+            ? ' <span class="badge" style="background:var(--gray-100);color:var(--gray-800)">停用</span>' : ''}${note(r)}</td>
           <td style="font-size:12px">${codeCell(r.location_id, locByCode)}</td>
           <td>${esc(r.google_group?.group_name ?? '—')}</td>
+          <td>${esc(bgName[r.google_group?.business_group_id] ?? '—')}</td>
           <td>${esc(r.areas?.area_name ?? '—')}</td>
-          <td>${esc(r.business_groups?.business_group_name ?? '—')}</td>
-          <td>${(r.store_members ?? []).map(m =>
-            `<div style="font-size:12px">${esc(m.name)} <span style="color:var(--gray-600)">${esc(m.email)}</span></div>`
-          ).join('') || '—'}</td>
           <td><button class="btn btn-secondary btn-sm btn-edit-store" data-id="${r.id}">編輯</button></td>
         </tr>`).join('')}
       </tbody>
     </table></div></div>
   `
 
-  const lists = { googleGroups, areaList, bgList, unregistered, locByCode }
+  const lists = { googleGroups, areaList, unregistered, locByCode, rows }
   document.getElementById('btn-add-store').addEventListener('click', () => storeModal(null, lists))
   content.querySelectorAll('.btn-edit-store').forEach(btn =>
-    btn.addEventListener('click', () => storeModal(rows.find(r => r.id == btn.dataset.id), lists)))
+    btn.addEventListener('click', () => storeModal(byId[btn.dataset.id], lists)))
   content.querySelectorAll('.btn-register-loc').forEach(btn =>
     btn.addEventListener('click', () => {
       const loc = locByCode[btn.dataset.code]
@@ -133,10 +140,12 @@ function codeCell(code, locByCode) {
   return `${esc(code)}<div style="color:var(--gray-600)">Google：${esc(loc.latest_name)}</div>`
 }
 
-function storeModal(row, { googleGroups, areaList, bgList, unregistered, locByCode }, prefill = null) {
+function storeModal(row, { googleGroups, areaList, unregistered, locByCode, rows }, prefill = null) {
   const isEdit = !!row
   const init   = row ?? prefill ?? {}
-  let pendingMembers = (row?.store_members ?? []).map(m => ({ ...m }))
+  // 可選為「換碼前舊門店」的：自己以外、且尚未被其他門店指定的
+  const takenPrev = new Set(rows.filter(r => r.prev_store_id && r.id !== row?.id).map(r => r.prev_store_id))
+  const prevOptions = rows.filter(r => r.id !== row?.id && !takenPrev.has(r.id))
 
   showModal(isEdit ? '編輯門店' : '新增門店', `
     <div class="form-group">
@@ -154,41 +163,34 @@ function storeModal(row, { googleGroups, areaList, bgList, unregistered, locByCo
     </div>
     <div class="form-grid">
       <div class="form-group">
-        <label class="form-label">品牌群組</label>
+        <label class="form-label">品牌</label>
         <select class="form-input" id="m-group-id">
           <option value="">—</option>
           ${(googleGroups ?? []).map(g => `<option value="${g.id}" ${init.group_id == g.id ? 'selected' : ''}>${esc(g.group_name)}</option>`).join('')}
         </select>
+        <div style="font-size:12px;color:var(--gray-600);margin-top:4px">事業群依品牌自動帶入</div>
       </div>
       <div class="form-group">
         <label class="form-label">區域</label>
         <select class="form-input" id="m-area-id">
           <option value="">—</option>
-          ${(areaList ?? []).map(a => `<option value="${a.id}" ${row?.area_id == a.id ? 'selected' : ''}>${esc(a.area_name)}</option>`).join('')}
+          ${(areaList ?? []).map(a => `<option value="${a.id}" ${init.area_id == a.id ? 'selected' : ''}>${esc(a.area_name)}</option>`).join('')}
         </select>
       </div>
-      <div class="form-group">
-        <label class="form-label">事業群</label>
-        <select class="form-input" id="m-bg-id">
-          <option value="">—</option>
-          ${(bgList ?? []).map(b => `<option value="${b.id}" ${row?.business_group_id == b.id ? 'selected' : ''}>${esc(b.business_group_name)}</option>`).join('')}
-        </select>
-      </div>
+    </div>
+    <div class="form-group">
+      <label class="form-label">換碼前的舊門店</label>
+      <select class="form-input" id="m-prev-id">
+        <option value="">— 無 —</option>
+        ${prevOptions.map(r => `<option value="${r.id}" ${init.prev_store_id == r.id ? 'selected' : ''}>${esc(r.store_name)}（代碼 ${esc(r.location_id ?? '未設定')}）</option>`).join('')}
+      </select>
+      <div style="font-size:12px;color:var(--gray-600);margin-top:4px">Google 門店換了代碼時指定舊門店，可見範圍會把舊代碼的評論一起算進來</div>
     </div>
     <div class="form-group">
       <label style="display:flex;align-items:center;gap:8px;font-size:14px">
         <input type="checkbox" id="m-is-active" ${init.is_active === false ? '' : 'checked'} /> 營業中
       </label>
       <div style="font-size:12px;color:var(--gray-600);margin-top:4px">取消勾選即為停用：評論仍保留，篩選選單會排到最後並標示「停用」</div>
-    </div>
-    <div class="form-group">
-      <label class="form-label">門店人員（可多人）</label>
-      <div id="mgr-list" style="margin-bottom:8px"></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <input class="form-input" id="new-mgr-name" placeholder="姓名" style="flex:1;min-width:100px" />
-        <input class="form-input" id="new-mgr-email" placeholder="信箱" type="email" style="flex:2;min-width:160px" />
-        <button class="btn btn-secondary btn-sm" id="btn-add-mgr">新增</button>
-      </div>
     </div>
   `, async () => {
     const name = document.getElementById('m-store-name').value.trim()
@@ -202,256 +204,158 @@ function storeModal(row, { googleGroups, areaList, bgList, unregistered, locByCo
       location_id: locationId,
       group_id: document.getElementById('m-group-id').value || null,
       area_id: document.getElementById('m-area-id').value || null,
-      business_group_id: document.getElementById('m-bg-id').value || null,
+      prev_store_id: document.getElementById('m-prev-id').value || null,
       is_active: document.getElementById('m-is-active').checked,
     }
 
-    let storeId = row?.id
-    if (isEdit) {
-      const { error } = await supabase.from('stores').update(payload).eq('id', storeId)
-      if (error) { toast('更新失敗：' + error.message, 'error'); return false }
-    } else {
-      const { data, error } = await supabase.from('stores').insert(payload).select('id').single()
-      if (error) { toast('新增失敗：' + error.message, 'error'); return false }
-      storeId = data.id
-    }
-
-    await supabase.from('store_members').delete().eq('store_id', storeId)
-    if (pendingMembers.length > 0) {
-      const { error } = await supabase.from('store_members').insert(
-        pendingMembers.map(m => ({ store_id: storeId, name: m.name || m.manager_name || '', email: m.email || m.manager_email }))
-      )
-      if (error) { toast('人員寫入失敗：' + error.message, 'error'); return false }
-    }
+    const { error } = isEdit
+      ? await supabase.from('stores').update(payload).eq('id', row.id)
+      : await supabase.from('stores').insert(payload)
+    if (error) { toast((isEdit ? '更新' : '新增') + '失敗：' + error.message, 'error'); return false }
 
     toast(isEdit ? '門店已更新' : '門店已新增', 'success')
     loadTab('stores')
-  }, () => {
-    renderMgrList('mgr-list', pendingMembers, () => renderMgrList('mgr-list', pendingMembers))
-    document.getElementById('btn-add-mgr').addEventListener('click', () => {
-      const email = document.getElementById('new-mgr-email').value.trim()
-      if (!email) { toast('請填入信箱', 'error'); return }
-      if (pendingMembers.some(m => (m.email ?? m.manager_email) === email)) { toast('此信箱已存在', 'error'); return }
-      pendingMembers.push({
-        name: document.getElementById('new-mgr-name').value.trim(),
-        email,
-      })
-      document.getElementById('new-mgr-name').value = ''
-      document.getElementById('new-mgr-email').value = ''
-      renderMgrList('mgr-list', pendingMembers, () => renderMgrList('mgr-list', pendingMembers))
-    })
   })
 }
 
 // ── Areas ──
 async function areas(content) {
-  const { data: rows, error } = await supabase.from('areas').select(`
-    id, area_name,
-    area_members(id, name, email)
-  `).order('id')
-
+  const [{ data: rows, error }, { data: storeRows }] = await Promise.all([
+    supabase.from('areas').select('id, area_name').order('id'),
+    supabase.from('stores').select('area_id, is_active'),
+  ])
   if (error) { content.innerHTML = errHtml(error); return }
 
+  const countBy = {}
+  for (const s of storeRows ?? []) if (s.is_active !== false && s.area_id) countBy[s.area_id] = (countBy[s.area_id] ?? 0) + 1
+  const noArea = (storeRows ?? []).filter(s => s.is_active !== false && !s.area_id).length
+
   content.innerHTML = `
+    <div class="info-block highlight" style="margin-bottom:12px;font-size:13px">
+      💡 誰可以看哪些區域，請到「使用者權限」勾選可見範圍。${noArea ? `目前有 <strong>${noArea}</strong> 家營業中門店尚未設定區域，請到「門店管理」補上。` : ''}
+    </div>
     <div style="display:flex;justify-content:flex-end;margin-bottom:12px">
       <button class="btn btn-primary" id="btn-add-area">＋ 新增區域</button>
     </div>
     <div class="table-wrap"><div class="table-scroll"><table>
-      <thead><tr><th>區域名稱</th><th>區域主管</th><th>操作</th></tr></thead>
+      <thead><tr><th>區域名稱</th><th>營業中門店</th><th>操作</th></tr></thead>
       <tbody>${rows.map(r => `<tr>
         <td>${esc(r.area_name)}</td>
-        <td>${(r.area_members ?? []).map(m =>
-          `<div style="font-size:12px">${esc(m.name)} <span style="color:var(--gray-600)">${esc(m.email)}</span></div>`
-        ).join('') || '—'}</td>
+        <td>${countBy[r.id] ?? 0} 家</td>
         <td><button class="btn btn-secondary btn-sm btn-edit-area" data-id="${r.id}">編輯</button></td>
       </tr>`).join('')}</tbody>
     </table></div></div>
   `
 
-  document.getElementById('btn-add-area').addEventListener('click', () => areaModal(null))
+  document.getElementById('btn-add-area').addEventListener('click', () => nameModal('區域', 'areas', 'area_name', null))
   content.querySelectorAll('.btn-edit-area').forEach(btn =>
-    btn.addEventListener('click', () =>
-      areaModal(rows.find(r => r.id == btn.dataset.id))))
-}
-
-function areaModal(row) {
-  const isEdit = !!row
-  let pendingMembers = (row?.area_members ?? []).map(m => ({ ...m }))
-
-  showModal(isEdit ? '編輯區域' : '新增區域', `
-    <div class="form-group">
-      <label class="form-label">區域名稱 *</label>
-      <input class="form-input" id="m-area-name" value="${esc(row?.area_name ?? '')}" />
-    </div>
-    <div class="form-group">
-      <label class="form-label">區域主管（可多人）</label>
-      <div id="mgr-list" style="margin-bottom:8px"></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <input class="form-input" id="new-mgr-name" placeholder="姓名" style="flex:1;min-width:100px" />
-        <input class="form-input" id="new-mgr-email" placeholder="信箱" type="email" style="flex:2;min-width:160px" />
-        <button class="btn btn-secondary btn-sm" id="btn-add-mgr">新增</button>
-      </div>
-    </div>
-  `, async () => {
-    const areaName = document.getElementById('m-area-name').value.trim()
-    if (!areaName) { toast('區域名稱必填', 'error'); return false }
-
-    const payload = { area_name: areaName }
-
-    let areaId = row?.id
-    if (isEdit) {
-      const { error } = await supabase.from('areas').update(payload).eq('id', areaId)
-      if (error) { toast('更新失敗：' + error.message, 'error'); return false }
-    } else {
-      const { data, error } = await supabase.from('areas').insert(payload).select('id').single()
-      if (error) { toast('新增失敗：' + error.message, 'error'); return false }
-      areaId = data.id
-    }
-
-    await supabase.from('area_members').delete().eq('area_id', areaId)
-    if (pendingMembers.length > 0) {
-      const { error } = await supabase.from('area_members').insert(
-        pendingMembers.map(m => ({ area_id: areaId, name: m.name || '', email: m.email }))
-      )
-      if (error) { toast('主管寫入失敗：' + error.message, 'error'); return false }
-    }
-
-    toast(isEdit ? '區域已更新' : '區域已新增', 'success')
-    loadTab('areas')
-  }, () => {
-    renderMgrList('mgr-list', pendingMembers, () => renderMgrList('mgr-list', pendingMembers))
-    document.getElementById('btn-add-mgr').addEventListener('click', () => {
-      const email = document.getElementById('new-mgr-email').value.trim()
-      if (!email) { toast('請填入信箱', 'error'); return }
-      pendingMembers.push({ name: document.getElementById('new-mgr-name').value.trim(), email })
-      document.getElementById('new-mgr-name').value = ''
-      document.getElementById('new-mgr-email').value = ''
-      renderMgrList('mgr-list', pendingMembers, () => renderMgrList('mgr-list', pendingMembers))
-    })
-  })
+    btn.addEventListener('click', () => nameModal('區域', 'areas', 'area_name', rows.find(r => r.id == btn.dataset.id))))
 }
 
 // ── Business Groups ──
 async function business(content) {
-  const { data: rows, error } = await supabase.from('business_groups').select(`
-    id, business_group_name,
-    business_group_members(id, name, email)
-  `).order('id')
-
+  const [{ data: rows, error }, { data: brands }] = await Promise.all([
+    supabase.from('business_groups').select('id, business_group_name').order('id'),
+    supabase.from('google_group').select('id, group_name, business_group_id').order('id'),
+  ])
   if (error) { content.innerHTML = errHtml(error); return }
 
+  const unassigned = (brands ?? []).filter(b => !b.business_group_id)
   content.innerHTML = `
+    <div class="info-block highlight" style="margin-bottom:12px;font-size:13px">
+      💡 品牌歸屬哪個事業群，請到「品牌群組」設定；誰可以看哪個事業群，請到「使用者權限」勾選可見範圍。
+      ${unassigned.length ? `<br>尚未指定事業群的品牌：${unassigned.map(b => esc(b.group_name)).join('、')}` : ''}
+    </div>
     <div style="display:flex;justify-content:flex-end;margin-bottom:12px">
       <button class="btn btn-primary" id="btn-add-bg">＋ 新增事業群</button>
     </div>
     <div class="table-wrap"><div class="table-scroll"><table>
-      <thead><tr><th>事業群名稱</th><th>事業群主管</th><th>操作</th></tr></thead>
+      <thead><tr><th>事業群名稱</th><th>旗下品牌</th><th>操作</th></tr></thead>
       <tbody>${rows.map(r => `<tr>
         <td>${esc(r.business_group_name)}</td>
-        <td>${(r.business_group_members ?? []).map(m =>
-          `<div style="font-size:12px">${esc(m.name)} <span style="color:var(--gray-600)">${esc(m.email)}</span></div>`
-        ).join('') || '—'}</td>
+        <td>${(brands ?? []).filter(b => b.business_group_id === r.id).map(b => esc(b.group_name)).join('、') || '—'}</td>
         <td><button class="btn btn-secondary btn-sm btn-edit-bg" data-id="${r.id}">編輯</button></td>
       </tr>`).join('')}</tbody>
     </table></div></div>
   `
 
-  document.getElementById('btn-add-bg').addEventListener('click', () => bgModal(null))
+  document.getElementById('btn-add-bg').addEventListener('click', () => nameModal('事業群', 'business_groups', 'business_group_name', null))
   content.querySelectorAll('.btn-edit-bg').forEach(btn =>
-    btn.addEventListener('click', () => bgModal(rows.find(r => r.id == btn.dataset.id))))
+    btn.addEventListener('click', () => nameModal('事業群', 'business_groups', 'business_group_name', rows.find(r => r.id == btn.dataset.id))))
 }
 
-function bgModal(row) {
+// 區域、事業群只有名稱可編輯
+function nameModal(label, table, column, row) {
   const isEdit = !!row
-  let pendingMembers = (row?.business_group_members ?? []).map(m => ({ ...m }))
-
-  showModal(isEdit ? '編輯事業群' : '新增事業群', `
+  const tab = table === 'areas' ? 'areas' : 'business'
+  showModal(isEdit ? `編輯${label}` : `新增${label}`, `
     <div class="form-group">
-      <label class="form-label">事業群名稱 *</label>
-      <input class="form-input" id="m-bg-name" value="${esc(row?.business_group_name ?? '')}" />
-    </div>
-    <div class="form-group">
-      <label class="form-label">事業群主管（可多人）</label>
-      <div id="mgr-list" style="margin-bottom:8px"></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <input class="form-input" id="new-mgr-name" placeholder="姓名" style="flex:1;min-width:100px" />
-        <input class="form-input" id="new-mgr-email" placeholder="信箱" type="email" style="flex:2;min-width:160px" />
-        <button class="btn btn-secondary btn-sm" id="btn-add-mgr">新增</button>
-      </div>
+      <label class="form-label">${label}名稱 *</label>
+      <input class="form-input" id="m-name" value="${esc(row?.[column] ?? '')}" />
     </div>
   `, async () => {
-    const bgName = document.getElementById('m-bg-name').value.trim()
-    if (!bgName) { toast('事業群名稱必填', 'error'); return false }
-
-    let bgId = row?.id
-    if (isEdit) {
-      const { error } = await supabase.from('business_groups').update({ business_group_name: bgName }).eq('id', bgId)
-      if (error) { toast('更新失敗：' + error.message, 'error'); return false }
-    } else {
-      const { data, error } = await supabase.from('business_groups').insert({ business_group_name: bgName }).select('id').single()
-      if (error) { toast('新增失敗：' + error.message, 'error'); return false }
-      bgId = data.id
-    }
-
-    await supabase.from('business_group_members').delete().eq('business_group_id', bgId)
-    if (pendingMembers.length > 0) {
-      const { error } = await supabase.from('business_group_members').insert(
-        pendingMembers.map(m => ({ business_group_id: bgId, name: m.name || '', email: m.email }))
-      )
-      if (error) { toast('主管寫入失敗：' + error.message, 'error'); return false }
-    }
-
-    toast(isEdit ? '事業群已更新' : '事業群已新增', 'success')
-    loadTab('business')
-  }, () => {
-    renderMgrList('mgr-list', pendingMembers, () => renderMgrList('mgr-list', pendingMembers))
-    document.getElementById('btn-add-mgr').addEventListener('click', () => {
-      const email = document.getElementById('new-mgr-email').value.trim()
-      if (!email) { toast('請填入信箱', 'error'); return }
-      pendingMembers.push({ name: document.getElementById('new-mgr-name').value.trim(), email })
-      document.getElementById('new-mgr-name').value = ''
-      document.getElementById('new-mgr-email').value = ''
-      renderMgrList('mgr-list', pendingMembers, () => renderMgrList('mgr-list', pendingMembers))
-    })
+    const name = document.getElementById('m-name').value.trim()
+    if (!name) { toast(`${label}名稱必填`, 'error'); return false }
+    const { error } = isEdit
+      ? await supabase.from(table).update({ [column]: name }).eq('id', row.id)
+      : await supabase.from(table).insert({ [column]: name })
+    if (error) { toast('儲存失敗：' + error.message, 'error'); return false }
+    toast(isEdit ? `${label}已更新` : `${label}已新增`, 'success')
+    loadTab(tab)
   })
 }
 
-// ── Google Groups ──
+// ── Google Groups（品牌）──
 async function groups(content) {
-  const { data: rows, error } = await supabase.from('google_group').select('*').order('id')
+  const [{ data: rows, error }, { data: bgList }] = await Promise.all([
+    supabase.from('google_group').select('*').order('id'),
+    supabase.from('business_groups').select('id, business_group_name').order('id'),
+  ])
   if (error) { content.innerHTML = errHtml(error); return }
+  const bgName = Object.fromEntries((bgList ?? []).map(b => [b.id, b.business_group_name]))
 
   content.innerHTML = `
     <div style="display:flex;justify-content:flex-end;margin-bottom:12px">
       <button class="btn btn-primary" id="btn-add-group">＋ 新增品牌</button>
     </div>
     <div class="table-wrap"><table>
-      <thead><tr><th>ID</th><th>品牌名稱</th><th>建立時間</th><th>操作</th></tr></thead>
+      <thead><tr><th>ID</th><th>品牌名稱</th><th>事業群</th><th>建立時間</th><th>操作</th></tr></thead>
       <tbody>${rows.map(r => `<tr>
-        <td>${r.id}</td><td>${esc(r.group_name)}</td><td>${fmtDate(r.created_at)}</td>
+        <td>${r.id}</td><td>${esc(r.group_name)}</td>
+        <td>${r.business_group_id ? esc(bgName[r.business_group_id] ?? '—') : '<span style="color:#b71c1c">未指定</span>'}</td>
+        <td>${fmtDate(r.created_at)}</td>
         <td><button class="btn btn-secondary btn-sm btn-edit-group" data-id="${r.id}">編輯</button></td>
       </tr>`).join('')}</tbody>
     </table></div>
   `
 
-  document.getElementById('btn-add-group').addEventListener('click', () => groupModal(null))
+  document.getElementById('btn-add-group').addEventListener('click', () => groupModal(null, bgList ?? []))
   content.querySelectorAll('.btn-edit-group').forEach(btn =>
-    btn.addEventListener('click', () => groupModal(rows.find(r => r.id == btn.dataset.id))))
+    btn.addEventListener('click', () => groupModal(rows.find(r => r.id == btn.dataset.id), bgList ?? [])))
 }
 
-function groupModal(row) {
+function groupModal(row, bgList) {
   const isEdit = !!row
   showModal(isEdit ? '編輯品牌' : '新增品牌', `
     <div class="form-group">
       <label class="form-label">品牌名稱 *</label>
       <input class="form-input" id="m-group-name" value="${esc(row?.group_name ?? '')}" />
     </div>
+    <div class="form-group">
+      <label class="form-label">事業群</label>
+      <select class="form-input" id="m-group-bg">
+        <option value="">— 未指定 —</option>
+        ${bgList.map(b => `<option value="${b.id}" ${row?.business_group_id == b.id ? 'selected' : ''}>${esc(b.business_group_name)}</option>`).join('')}
+      </select>
+      <div style="font-size:12px;color:var(--gray-600);margin-top:4px">旗下門店自動歸入此事業群</div>
+    </div>
   `, async () => {
     const name = document.getElementById('m-group-name').value.trim()
     if (!name) { toast('品牌名稱必填', 'error'); return false }
+    const payload = { group_name: name, business_group_id: document.getElementById('m-group-bg').value || null }
     const { error } = isEdit
-      ? await supabase.from('google_group').update({ group_name: name }).eq('id', row.id)
-      : await supabase.from('google_group').insert({ group_name: name })
+      ? await supabase.from('google_group').update(payload).eq('id', row.id)
+      : await supabase.from('google_group').insert(payload)
     if (error) { toast('儲存失敗：' + error.message, 'error'); return false }
     toast(isEdit ? '品牌已更新' : '品牌已新增', 'success')
     loadTab('groups')
@@ -459,91 +363,215 @@ function groupModal(row) {
 }
 
 // ── Users ──
-async function users(content) {
-  const { data: rows, error } = await supabase.from('user_roles').select('*').order('id')
-  if (error) { content.innerHTML = errHtml(error); return }
+const USER_ROLES = ['store', 'area_manager', 'group_manager', 'headquarters', 'super_admin']
 
-  const ALL_ROLES = ['store', 'area_manager', 'group_manager', 'headquarters', 'super_admin']
-  const ROLE_LABELS = {
-    store: '門店人員', area_manager: '區域主管', group_manager: '事業群主管',
-    headquarters: '總部', super_admin: '最高管理員',
+async function users(content) {
+  const [{ data: rows, error }, { data: scopeRows, error: scopeErr }, scopeData] = await Promise.all([
+    supabase.from('user_roles').select('*').order('id'),
+    supabase.from('user_scopes').select('email, scope_type, scope_value'),
+    loadScopeData().catch(e => e),
+  ])
+  if (error) { content.innerHTML = errHtml(error); return }
+  if (scopeErr || scopeData instanceof Error) {
+    content.innerHTML = errHtml({ message: '找不到可見範圍資料表，請先執行 supabase_migration_v13.sql' })
+    return
   }
+
+  const scopesByEmail = {}
+  for (const r of scopeRows) (scopesByEmail[r.email] ??= []).push({ type: r.scope_type, value: r.scope_value })
+  const superAdmins = rows.filter(r => r.role === ROLES.SUPER_ADMIN).length
 
   content.innerHTML = `
     <div class="info-block highlight" style="margin-bottom:12px;font-size:13px">
-      💡 所有登入帳號的角色都在此管理。帳號對應到門店/區域/事業群，請到各自管理頁新增人員信箱。
+      💡 角色決定可使用的功能；可見門店由「可見範圍」勾選決定（多項取聯集）。最高管理員一律可看全集團。
     </div>
     <div style="display:flex;justify-content:flex-end;margin-bottom:12px">
       <button class="btn btn-primary" id="btn-add-user">＋ 新增帳號</button>
     </div>
-    <div class="table-wrap"><table>
-      <thead><tr><th>信箱</th><th>角色</th><th>Google 回覆</th><th>建立時間</th><th>操作</th></tr></thead>
+    <div class="table-wrap"><div class="table-scroll"><table>
+      <thead><tr><th>信箱</th><th>角色</th><th>可見範圍</th><th>Google 回覆</th><th>操作</th></tr></thead>
       <tbody>${rows.map(r => `<tr>
         <td>${esc(r.email)}</td>
         <td><span class="badge" style="background:var(--gray-100);color:var(--gray-800)">${ROLE_LABELS[r.role] ?? r.role}</span></td>
+        <td style="font-size:13px">${scopeSummary(r.role === ROLES.SUPER_ADMIN ? [{ type: 'ALL' }] : scopesByEmail[r.email] ?? [], scopeData)}</td>
         <td>${r.can_reply
           ? '<span class="badge badge-replied">✓ 開啟</span>'
           : '<span class="badge badge-closed">✗ 關閉</span>'}</td>
-        <td>${fmtDate(r.created_at)}</td>
-        <td>
+        <td style="white-space:nowrap">
           <button class="btn btn-secondary btn-sm btn-edit-user" data-id="${r.id}">編輯</button>
           <button class="btn btn-danger btn-sm btn-del-user" data-id="${r.id}" style="margin-left:4px">刪除</button>
         </td>
       </tr>`).join('')}</tbody>
-    </table></div>
+    </table></div></div>
   `
 
-  document.getElementById('btn-add-user').addEventListener('click', () => userModal(null, ALL_ROLES, ROLE_LABELS))
+  const open = row => userModal(row, scopesByEmail[row?.email] ?? [], scopeData, superAdmins)
+  document.getElementById('btn-add-user').addEventListener('click', () => open(null))
   content.querySelectorAll('.btn-edit-user').forEach(btn =>
-    btn.addEventListener('click', () => userModal(rows.find(r => r.id == btn.dataset.id), ALL_ROLES, ROLE_LABELS)))
+    btn.addEventListener('click', () => open(rows.find(r => r.id == btn.dataset.id))))
   content.querySelectorAll('.btn-del-user').forEach(btn =>
     btn.addEventListener('click', async () => {
-      if (!confirm('確定要刪除此帳號？')) return
-      const { error } = await supabase.from('user_roles').delete().eq('id', btn.dataset.id)
-      if (error) toast('刪除失敗：' + error.message, 'error')
-      else { toast('帳號已刪除', 'success'); loadTab('users') }
+      const row = rows.find(r => r.id == btn.dataset.id)
+      if (row.role === ROLES.SUPER_ADMIN && superAdmins <= 1) { toast('不能刪除最後一位最高管理員', 'error'); return }
+      if (!confirm(`確定要刪除帳號 ${row.email}？`)) return
+      const { error } = await supabase.from('user_roles').delete().eq('id', row.id)
+      if (error) { toast('刪除失敗：' + error.message, 'error'); return }
+      await supabase.from('user_scopes').delete().eq('email', row.email)
+      toast('帳號已刪除', 'success'); loadTab('users')
     }))
 }
 
-function userModal(row, allRoles, roleLabels) {
+// 表格中的範圍摘要
+function scopeSummary(scopes, data) {
+  if (scopes.some(s => s.type === 'ALL')) return '<strong>全集團</strong>'
+  if (!scopes.length) return '<span style="color:#b71c1c">未設定（看不到資料）</span>'
+  const name = {
+    business_group: id => data.businessGroups.find(b => String(b.id) === id)?.business_group_name,
+    brand:          id => data.brands.find(b => String(b.id) === id)?.group_name,
+    area:           id => data.areas.find(a => String(a.id) === id)?.area_name,
+  }
+  const labels = scopes.filter(s => name[s.type]).map(s => name[s.type](String(s.value)) ?? `（已刪除 ${s.value}）`)
+  const storeCount = scopes.filter(s => s.type === 'store').length
+  if (storeCount) labels.push(`${storeCount} 家指定門店`)
+  const { entities } = expandScopes(scopes, data)
+  return `${esc(labels.join('、'))}<div style="font-size:12px;color:var(--gray-600)">共 ${entities.length} 家</div>`
+}
+
+function userModal(row, initialScopes, data, superAdmins) {
   const isEdit = !!row
+  let scopes = initialScopes.map(s => ({ type: s.type, value: s.value == null ? null : String(s.value) }))
+
   showModal(isEdit ? '編輯帳號' : '新增帳號', `
-    <div class="form-group">
-      <label class="form-label">信箱 *</label>
-      <input class="form-input" id="m-email" type="text" value="${esc(row?.email ?? '')}" ${isEdit ? 'readonly style="background:var(--gray-50)"' : ''} />
+    <div class="form-grid">
+      <div class="form-group">
+        <label class="form-label">信箱 *</label>
+        <input class="form-input" id="m-email" type="text" value="${esc(row?.email ?? '')}" ${isEdit ? 'readonly style="background:var(--gray-50)"' : ''} />
+      </div>
+      <div class="form-group">
+        <label class="form-label">角色 *</label>
+        <select class="form-input" id="m-role">
+          ${USER_ROLES.map(r => `<option value="${r}" ${row?.role === r ? 'selected' : ''}>${ROLE_LABELS[r]}</option>`).join('')}
+        </select>
+      </div>
     </div>
     <div class="form-group">
-      <label class="form-label">角色 *</label>
-      <select class="form-input" id="m-role">
-        ${allRoles.map(r => `<option value="${r}" ${row?.role === r ? 'selected' : ''}>${roleLabels[r]}</option>`).join('')}
-      </select>
-    </div>
-    <div class="form-group">
-      <label class="form-label" style="display:flex;align-items:center;justify-content:space-between">
-        <span>Google 回覆功能</span>
+      <label style="display:flex;align-items:center;gap:10px;font-size:14px">
         <label class="toggle-switch">
           <input type="checkbox" id="m-can-reply" ${row?.can_reply ? 'checked' : ''} />
           <span class="toggle-slider"></span>
         </label>
+        Google 回覆功能
       </label>
-      <div style="font-size:12px;color:var(--gray-600);margin-top:4px">
-        開啟後，該帳號可在評論詳情中送出 Google 回覆
+      <div style="font-size:12px;color:var(--gray-600);margin-top:4px">開啟後，該帳號可在評論詳情中送出 Google 回覆（只限可見範圍內的門店）</div>
+    </div>
+    <div class="form-group">
+      <div class="scope-head">
+        <span class="form-label" style="margin:0">可見範圍</span>
+        <span id="scope-count"></span>
       </div>
+      <div id="scope-tree" class="scope-tree"></div>
     </div>
   `, async () => {
+    const email = document.getElementById('m-email').value.trim()
+    const role  = document.getElementById('m-role').value
+    if (!email) { toast('信箱必填', 'error'); return false }
+    if (isEdit && row.role === ROLES.SUPER_ADMIN && role !== ROLES.SUPER_ADMIN && superAdmins <= 1) {
+      toast('不能把最後一位最高管理員改成其他角色', 'error'); return false
+    }
     const payload = {
-      email:      document.getElementById('m-email').value.trim(),
-      role:       document.getElementById('m-role').value,
+      email, role,
       can_reply:  document.getElementById('m-can-reply').checked,
       updated_at: new Date().toISOString(),
     }
-    if (!payload.email) { toast('信箱必填', 'error'); return false }
     const { error } = isEdit
       ? await supabase.from('user_roles').update(payload).eq('id', row.id)
       : await supabase.from('user_roles').insert(payload)
     if (error) { toast('儲存失敗：' + error.message, 'error'); return false }
+    try { await saveUserScopes(email, scopes) }
+    catch (e) { toast('可見範圍儲存失敗：' + e.message, 'error'); return false }
     toast(isEdit ? '帳號已更新' : '帳號已新增', 'success')
     loadTab('users')
+  }, () => {
+    document.querySelector('.modal').classList.add('modal-wide')
+    const treeEl  = document.getElementById('scope-tree')
+    const countEl = document.getElementById('scope-count')
+    const roleEl  = document.getElementById('m-role')
+    const openState = new Set()   // 記住展開的節點，重繪後維持
+
+    const has = (type, v) => scopes.some(s => s.type === type && s.value === (v == null ? null : String(v)))
+    const toggle = (type, v) => {
+      const val = v == null ? null : String(v)
+      scopes = has(type, val)
+        ? scopes.filter(s => !(s.type === type && s.value === val))
+        : type === 'ALL' ? [{ type, value: null }]
+        : [...scopes.filter(s => s.type !== 'ALL'), { type, value: val }]
+      render()
+    }
+    const box = (type, v, text, covered = false) => `
+      <label class="scope-box${covered ? ' covered' : ''}">
+        <input type="checkbox" data-type="${type}" data-value="${v ?? ''}" ${covered || has(type, v) ? 'checked' : ''} ${covered ? 'disabled' : ''} />
+        <span>${text}</span>
+      </label>`
+    const details = (key, summary, body) => `
+      <details data-key="${key}" ${openState.has(key) ? 'open' : ''}><summary>${summary}</summary><div class="scope-children">${body}</div></details>`
+
+    const render = () => {
+      const isSuper = roleEl.value === ROLES.SUPER_ADMIN
+      const all = isSuper || has('ALL')
+      const { entities, codes } = expandScopes(isSuper ? [{ type: 'ALL' }] : scopes, data)
+      countEl.innerHTML = all
+        ? '可見 <strong>全集團</strong>'
+        : `可見門店 <strong>${entities.length}</strong> 家 <span style="color:var(--gray-600)">（含換碼前共 ${codes.size} 個代碼）</span>`
+
+      if (isSuper) {
+        treeEl.innerHTML = '<div class="scope-note">最高管理員一律可看全集團</div>'
+        return
+      }
+      if (all) {
+        treeEl.innerHTML = box('ALL', null, '<strong>全集團</strong>')
+        return
+      }
+
+      const entityLabel = e => `${esc(e.name)} <span class="scope-code">（${e.codes.map(esc).join(' / ') || '未設定代碼'}）</span>${e.active ? '' : ' <span class="scope-off">停用</span>'}`
+      const brandNode = (b, gOn) => {
+        const list = data.entities.filter(e => e.brandId === b.id)
+        if (!list.length) return ''
+        const bOn = gOn || has('brand', b.id)
+        return details(`b${b.id}`, box('brand', b.id, `${esc(b.group_name)}（${list.length} 家）`, gOn),
+          list.map(e => box('store', e.id, entityLabel(e), bOn)).join(''))
+      }
+
+      const groupsHtml = data.businessGroups.map(g => {
+        const brands = data.brands.filter(b => b.business_group_id === g.id)
+        const body = brands.map(b => brandNode(b, has('business_group', g.id))).join('')
+        if (!body) return ''
+        return details(`g${g.id}`, box('business_group', g.id, esc(g.business_group_name)), body)
+      }).join('')
+
+      const orphanBrands = data.brands.filter(b => !b.business_group_id || !data.businessGroups.some(g => g.id === b.business_group_id))
+      const orphanBody = orphanBrands.map(b => brandNode(b, false)).join('')
+        + data.entities.filter(e => e.brandId == null).map(e => box('store', e.id, entityLabel(e))).join('')
+      const orphanHtml = orphanBody ? details('g-none', '<span class="scope-muted">未分事業群</span>', orphanBody) : ''
+
+      treeEl.innerHTML = `
+        ${box('ALL', null, '<strong>全集團</strong>')}
+        ${groupsHtml}${orphanHtml}
+        <div class="scope-areas">
+          <div class="scope-muted" style="width:100%">區域</div>
+          ${data.areas.map(a => box('area', a.id, esc(a.area_name))).join('')}
+        </div>`
+    }
+
+    treeEl.addEventListener('change', e => {
+      const t = e.target
+      if (t.matches('input[type=checkbox][data-type]')) toggle(t.dataset.type, t.dataset.value === '' ? null : t.dataset.value)
+    })
+    treeEl.addEventListener('toggle', e => {
+      const key = e.target.dataset?.key
+      if (key) e.target.open ? openState.add(key) : openState.delete(key)
+    }, true)
+    roleEl.addEventListener('change', render)
+    render()
   })
 }
 
@@ -632,28 +660,6 @@ async function importReviews(content) {
 }
 
 // ── Helpers ──
-function renderMgrList(listId, members, onChange) {
-  const el = document.getElementById(listId)
-  if (!el) return
-  if (members.length === 0) {
-    el.innerHTML = '<div style="color:var(--gray-400);font-size:13px">尚無人員</div>'
-    return
-  }
-  el.innerHTML = members.map((m, i) => `
-    <div style="display:flex;align-items:center;gap:8px;padding:6px 8px;background:var(--gray-50);border-radius:6px;margin-bottom:6px">
-      <span style="font-size:13px;flex:1">${esc(m.name || m.manager_name || '')} <span style="color:var(--gray-600)">${esc(m.email || m.manager_email || '')}</span></span>
-      <button class="btn btn-danger btn-sm btn-rm-mgr" data-i="${i}" style="flex-shrink:0">移除</button>
-    </div>
-  `).join('')
-
-  el.querySelectorAll('.btn-rm-mgr').forEach(btn =>
-    btn.addEventListener('click', () => {
-      members.splice(+btn.dataset.i, 1)
-      renderMgrList(listId, members, onChange)
-    })
-  )
-}
-
 function showModal(title, bodyHtml, onSave, afterRender) {
   const backdrop = document.createElement('div')
   backdrop.className = 'modal-backdrop'

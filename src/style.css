@@ -1570,3 +1570,28 @@ textarea.form-input { resize: vertical; min-height: 90px; line-height: 1.6; }
   .month-chart { overflow: visible; }
   * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
 }
+
+/* ── 使用者可見範圍（與 BI 相同的勾選樹）── */
+.modal.modal-wide { max-width: 860px; }
+.scope-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 8px; font-size: 14px; }
+.scope-tree {
+  border: 1px solid var(--gray-200); border-radius: var(--radius);
+  padding: 12px 14px; max-height: 46vh; overflow: auto; font-size: 14px;
+}
+.scope-tree details { margin: 2px 0; }
+.scope-tree summary { cursor: pointer; padding: 3px 0; }
+.scope-tree summary .scope-box { display: inline-flex; }
+.scope-children { padding-left: 22px; }
+.scope-children > .scope-box { display: flex; }
+.scope-box { display: inline-flex; align-items: center; gap: 6px; padding: 3px 0; cursor: pointer; }
+.scope-box input { cursor: pointer; }
+.scope-box.covered { color: var(--gray-600); cursor: default; }
+.scope-box.covered input { cursor: default; }
+.scope-code { color: var(--gray-600); font-size: 12px; }
+.scope-off { font-size: 11px; padding: 1px 6px; border-radius: 8px; background: var(--gray-100); color: var(--gray-800); }
+.scope-muted { color: var(--gray-600); font-size: 13px; }
+.scope-note { color: var(--gray-600); }
+.scope-areas {
+  display: flex; flex-wrap: wrap; gap: 4px 18px;
+  margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--gray-200);
+}

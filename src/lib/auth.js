@@ -1,4 +1,5 @@
 import { supabase } from './supabase.js'
+import { buildScopeData, expandScopes, loadUserScopes } from './scope.js'
 
 export const ROLES = {
   STORE:         'store',
@@ -34,8 +35,9 @@ export async function getSession() {
   return session
 }
 
+// 回傳 { role, canReply, scopes: [{ type, value }], all }
+// 角色只決定功能（管理頁、首頁），可見門店完全由 user_scopes 決定；最高管理員一律全集團
 export async function resolveRole(email) {
-  // 1. 確認角色與回覆權限
   const { data: userRole } = await supabase
     .from('user_roles')
     .select('role, can_reply')
@@ -48,53 +50,36 @@ export async function resolveRole(email) {
   // super_admin 若 DB 未設定（舊資料），仍預設為 true
   const canReply = userRole.can_reply ?? (role === ROLES.SUPER_ADMIN)
 
-  // 2. 依角色查詢對應的範圍（門店/區域/事業群）
-  if (role === ROLES.STORE) {
-    const { data } = await supabase
-      .from('store_members')
-      .select('store_id')
-      .eq('email', email)
-    return { role, canReply, scopeIds: data?.map(r => r.store_id) ?? [] }
+  let scopes
+  try {
+    scopes = await loadUserScopes(email)
+  } catch {
+    // 尚未執行 supabase_migration_v13.sql：總部與最高管理員維持全集團，其他人暫時看不到資料
+    scopes = (role === ROLES.SUPER_ADMIN || role === ROLES.HEADQUARTERS) ? [{ type: 'ALL', value: null }] : []
   }
-
-  if (role === ROLES.AREA_MANAGER) {
-    const { data } = await supabase
-      .from('area_members')
-      .select('area_id')
-      .eq('email', email)
-    return { role, canReply, scopeIds: data?.map(r => r.area_id) ?? [] }
-  }
-
-  if (role === ROLES.GROUP_MANAGER) {
-    const { data } = await supabase
-      .from('business_group_members')
-      .select('business_group_id')
-      .eq('email', email)
-    return { role, canReply, scopeIds: data?.map(r => r.business_group_id) ?? [] }
-  }
-
-  // headquarters / super_admin — 全域存取，不需 scope
-  return { role, canReply, scopeIds: [] }
+  const all = role === ROLES.SUPER_ADMIN || scopes.some(s => s.type === 'ALL')
+  return { role, canReply, scopes, all }
 }
 
 // 全域角色查評論時不以 stores 表過濾，未登記門店的評論也要看得到
 export function hasGlobalAccess(roleInfo) {
-  return roleInfo.role === ROLES.SUPER_ADMIN || roleInfo.role === ROLES.HEADQUARTERS
+  return !!roleInfo.all
 }
 
 // 評論以 Google 門店代碼（location_id）對應門店，店名可自由修改
 // 回傳 { stores: [{ code, name }], brands: [{ id, name, codes }], nameByCode }
 export async function getAccessibleStores(roleInfo) {
-  const { role, scopeIds } = roleInfo
-  let query = supabase.from('stores').select('store_name, location_id, group_id, is_active').order('id')
-  if (role === ROLES.GROUP_MANAGER)     query = query.in('business_group_id', scopeIds)
-  else if (role === ROLES.AREA_MANAGER) query = query.in('area_id', scopeIds)
-  else if (role === ROLES.STORE)        query = query.in('id', scopeIds)
-
-  const [{ data: rows }, { data: brandRows }] = await Promise.all([
-    query,
-    supabase.from('google_group').select('id, group_name').order('id'),
+  const [{ data: allRows }, { data: brandRows }] = await Promise.all([
+    supabase.from('stores').select('id, store_name, location_id, group_id, area_id, is_active, prev_store_id').order('id'),
+    supabase.from('google_group').select('id, group_name, business_group_id').order('id'),
   ])
+
+  let rows = allRows ?? []
+  if (!roleInfo.all) {
+    const data = buildScopeData([], brandRows ?? [], [], rows)
+    const { storeIds } = expandScopes(roleInfo.scopes ?? [], data)
+    rows = rows.filter(r => storeIds.has(r.id))
+  }
 
   // 同一代碼可能有重複登記的門店，只取第一筆
   const byCode = new Map()
