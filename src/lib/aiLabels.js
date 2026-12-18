@@ -5,6 +5,7 @@ import { normalizeLabels } from './labelNormalize.js'
 
 const CONCURRENCY = 4
 const LOOKUP_CHUNK = 100
+const LOOKUP_CONCURRENCY = 8
 
 export const normalizeText = text => String(text ?? '').trim().slice(0, AI_LABEL_MAX_CHARS)
 
@@ -27,9 +28,10 @@ export async function labelTexts(entries, onProgress = () => {}) {
   const keyByHash = new Map(keys.map((k, i) => [hashes[i], k]))
   const result = new Map()
 
-  // 1. 快取
-  for (let i = 0; i < hashes.length; i += LOOKUP_CHUNK) {
-    const chunk = hashes.slice(i, i + LOOKUP_CHUNK)
+  // 1. 快取（每次查 100 筆，同時發 LOOKUP_CONCURRENCY 個查詢）
+  const chunks = []
+  for (let i = 0; i < hashes.length; i += LOOKUP_CHUNK) chunks.push(hashes.slice(i, i + LOOKUP_CHUNK))
+  const lookup = async chunk => {
     const { data, error } = await supabase.from('ai_text_labels')
       .select('text_hash, pros, cons')
       .eq('prompt_version', AI_LABEL_VERSION)
@@ -40,6 +42,9 @@ export async function labelTexts(entries, onProgress = () => {}) {
     }
     for (const r of data) result.set(keyByHash.get(r.text_hash), normalizeLabels(r))
   }
+  let nextChunk = 0
+  const lookupWorker = async () => { while (nextChunk < chunks.length) await lookup(chunks[nextChunk++]) }
+  await Promise.all(Array.from({ length: Math.min(LOOKUP_CONCURRENCY, chunks.length) }, lookupWorker))
 
   const total = keys.length
   onProgress(result.size, total)
