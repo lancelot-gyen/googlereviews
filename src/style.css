@@ -1595,3 +1595,9 @@ textarea.form-input { resize: vertical; min-height: 90px; line-height: 1.6; }
   display: flex; flex-wrap: wrap; gap: 4px 18px;
   margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--gray-200);
 }
+
+.login-error {
+  margin: 0 0 16px; padding: 10px 12px; border-radius: var(--radius);
+  background: #fdecea; border: 1px solid #f5c6cb; color: #b71c1c;
+  font-size: 13px; text-align: left; line-height: 1.5;
+}

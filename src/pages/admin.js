@@ -1,5 +1,5 @@
 import { supabase } from '../lib/supabase.js'
-import { ROLES, ROLE_LABELS } from '../lib/auth.js'
+import { ROLES, ROLE_LABELS, isAllowedEmail, ALLOWED_DOMAIN } from '../lib/auth.js'
 import { loadScopeData, expandScopes, saveUserScopes } from '../lib/scope.js'
 import { toast } from '../lib/toast.js'
 
@@ -383,7 +383,7 @@ async function users(content) {
 
   content.innerHTML = `
     <div class="info-block highlight" style="margin-bottom:12px;font-size:13px">
-      💡 角色決定可使用的功能；可見門店由「可見範圍」勾選決定（多項取聯集）。最高管理員一律可看全集團。
+      💡 角色決定可使用的功能；可見門店由「可見範圍」勾選決定（多項取聯集）。最高管理員一律可看全集團。<br>@gyen.com.tw 帳號第一次用 Google 登入會自動註冊，出現在此清單後再勾選可見範圍即可開通。
     </div>
     <div style="display:flex;justify-content:flex-end;margin-bottom:12px">
       <button class="btn btn-primary" id="btn-add-user">＋ 新增帳號</button>
@@ -391,7 +391,7 @@ async function users(content) {
     <div class="table-wrap"><div class="table-scroll"><table>
       <thead><tr><th>信箱</th><th>角色</th><th>可見範圍</th><th>Google 回覆</th><th>操作</th></tr></thead>
       <tbody>${rows.map(r => `<tr>
-        <td>${esc(r.email)}</td>
+        <td>${esc(r.email)}${isAllowedEmail(r.email) ? '' : '<div style="font-size:12px;color:#b71c1c">非公司信箱，無法用 Google 登入</div>'}</td>
         <td><span class="badge" style="background:var(--gray-100);color:var(--gray-800)">${ROLE_LABELS[r.role] ?? r.role}</span></td>
         <td style="font-size:13px">${scopeSummary(r.role === ROLES.SUPER_ADMIN ? [{ type: 'ALL' }] : scopesByEmail[r.email] ?? [], scopeData)}</td>
         <td>${r.can_reply
@@ -445,7 +445,7 @@ function userModal(row, initialScopes, data, superAdmins) {
     <div class="form-grid">
       <div class="form-group">
         <label class="form-label">信箱 *</label>
-        <input class="form-input" id="m-email" type="text" value="${esc(row?.email ?? '')}" ${isEdit ? 'readonly style="background:var(--gray-50)"' : ''} />
+        <input class="form-input" id="m-email" type="text" value="${esc(row?.email ?? '')}" placeholder="name@gyen.com.tw" />
       </div>
       <div class="form-group">
         <label class="form-label">角色 *</label>
@@ -475,6 +475,12 @@ function userModal(row, initialScopes, data, superAdmins) {
     const email = document.getElementById('m-email').value.trim()
     const role  = document.getElementById('m-role').value
     if (!email) { toast('信箱必填', 'error'); return false }
+    if (!isAllowedEmail(email) && !confirm(`${email} 不是 @${ALLOWED_DOMAIN} 帳號，無法用 Google 登入。仍要儲存嗎？`)) return false
+    const renamed = isEdit && email !== row.email
+    if (renamed) {
+      const { data: dup } = await supabase.from('user_roles').select('id').eq('email', email).neq('id', row.id)
+      if (dup?.length) { toast('這個信箱已經有帳號了', 'error'); return false }
+    }
     if (isEdit && row.role === ROLES.SUPER_ADMIN && role !== ROLES.SUPER_ADMIN && superAdmins <= 1) {
       toast('不能把最後一位最高管理員改成其他角色', 'error'); return false
     }
@@ -487,7 +493,10 @@ function userModal(row, initialScopes, data, superAdmins) {
       ? await supabase.from('user_roles').update(payload).eq('id', row.id)
       : await supabase.from('user_roles').insert(payload)
     if (error) { toast('儲存失敗：' + error.message, 'error'); return false }
-    try { await saveUserScopes(email, scopes) }
+    try {
+      await saveUserScopes(email, scopes)
+      if (renamed) await saveUserScopes(row.email, [])
+    }
     catch (e) { toast('可見範圍儲存失敗：' + e.message, 'error'); return false }
     toast(isEdit ? '帳號已更新' : '帳號已新增', 'success')
     loadTab('users')

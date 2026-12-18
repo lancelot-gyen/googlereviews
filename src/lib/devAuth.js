@@ -1,10 +1,11 @@
 // ============================================================
 // 開發模式登入（Dev Auth）
 // 不走 Google OAuth，以輸入 Email 方式模擬登入
-// 上線後將 DEV_MODE 改為 false 即可還原 Google 登入
+// 只在本機開發伺服器（npm run dev）且 .env.local 設定 VITE_DEV_LOGIN=true 時啟用；
+// 正式站一律走 Google 登入
 // ============================================================
 
-export const DEV_MODE = true
+export const DEV_MODE = import.meta.env.DEV && import.meta.env.VITE_DEV_LOGIN === 'true'
 
 const DEV_SESSION_KEY = 'dev_session_email'
 

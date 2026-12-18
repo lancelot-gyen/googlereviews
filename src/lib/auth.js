@@ -17,12 +17,26 @@ export const ROLE_LABELS = {
   super_admin:   '最高管理員',
 }
 
+// 只接受公司網域的 Google 帳號登入與註冊
+export const ALLOWED_DOMAIN = 'gyen.com.tw'
+export const isAllowedEmail = email => String(email ?? '').toLowerCase().endsWith('@' + ALLOWED_DOMAIN)
+
 export async function signInWithGoogle() {
   const { error } = await supabase.auth.signInWithOAuth({
     provider: 'google',
-    options: { redirectTo: window.location.origin },
+    options: {
+      redirectTo: window.location.origin,
+      // hd：Google 帳號選單只列出公司網域帳號；select_account：每次都讓使用者選帳號
+      queryParams: { hd: ALLOWED_DOMAIN, prompt: 'select_account' },
+    },
   })
   if (error) throw error
+}
+
+// 公司網域帳號第一次登入時自動註冊：建立帳號（門店人員、無可見範圍），等管理員勾選範圍
+export async function registerUser(email) {
+  const { error } = await supabase.from('user_roles').insert({ email, role: ROLES.STORE, can_reply: false })
+  if (error && !/duplicate|unique/i.test(error.message)) throw error
 }
 
 export async function signOut() {

@@ -2,11 +2,11 @@ import { signInWithGoogle } from '../lib/auth.js'
 import { DEV_MODE, devSignIn } from '../lib/devAuth.js'
 import { toast } from '../lib/toast.js'
 
-export function renderLogin() {
+export function renderLogin(errorMessage = null) {
   if (DEV_MODE) {
     renderDevLogin()
   } else {
-    renderGoogleLogin()
+    renderGoogleLogin(errorMessage)
   }
 }
 
@@ -70,21 +70,22 @@ function renderDevLogin() {
 }
 
 // ── 正式模式：Google OAuth 登入 ──────────────────────────
-function renderGoogleLogin() {
+function renderGoogleLogin(errorMessage) {
   document.getElementById('app').innerHTML = `
     <div class="login-page">
       <div class="login-card">
         <div class="login-logo">🔥</div>
         <div class="login-brand-name">橘焱胡同集團</div>
         <h1>Google 評論管理系統</h1>
-        <p>請使用公司 Google 帳號登入<br>以進入評論管理後台</p>
+        <p>請使用公司 Google 帳號（@gyen.com.tw）登入<br>以進入評論管理後台</p>
+        ${errorMessage ? `<div class="login-error">⚠️ ${esc(errorMessage)}</div>` : ''}
         <div class="login-divider">安全登入</div>
         <button class="btn-google" id="btn-google-login">
           <img src="https://www.google.com/favicon.ico" alt="Google" />
           使用 Google 帳號登入
         </button>
         <div class="login-footer">
-          僅限授權帳號使用 · 橘焱胡同集團
+          僅限 @gyen.com.tw 帳號使用 · 橘焱胡同集團
         </div>
       </div>
     </div>
@@ -100,14 +101,16 @@ function renderGoogleLogin() {
 }
 
 // ── 無權限畫面 ────────────────────────────────────────────
-export function renderNoAccess(email, onLogout) {
+export function renderNoAccess(email, onLogout, registered = false) {
   document.getElementById('app').innerHTML = `
     <div class="login-page">
       <div class="login-card">
         <div class="no-access">
           <div class="icon">🔒</div>
-          <h3>無存取權限</h3>
-          <p>帳號 <strong>${esc(email)}</strong> 尚未被授權，<br>請聯繫系統管理員開通權限。</p>
+          <h3>${registered ? '等待開通' : '無存取權限'}</h3>
+          <p>帳號 <strong>${esc(email)}</strong> ${registered
+            ? '已完成註冊，<br>請聯繫系統管理員設定可查看的門店。'
+            : '尚未被授權，<br>請聯繫系統管理員開通權限。'}</p>
         </div>
         <button class="btn btn-secondary" id="btn-logout" style="margin-top:24px;width:100%;justify-content:center;">
           ⏻ 登出並返回
