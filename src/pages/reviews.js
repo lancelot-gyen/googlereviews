@@ -7,9 +7,13 @@ const PAGE_SIZE = 20
 
 const STATUS_BADGE = {
   '未處理': 'badge-unprocessed',
+  '待回覆': 'badge-pending',
   '處理中': 'badge-processing',
   '已回覆': 'badge-replied',
+  '已完成': 'badge-done',
 }
+// 待回覆、已完成由 n8n 寫入（負評有草稿待回覆／好評不需回覆）；已回覆 = 已送出至 Google
+const STATUSES = Object.keys(STATUS_BADGE)
 
 const STAR_MAP = { 'ONE': 1, 'TWO': 2, 'THREE': 3, 'FOUR': 4, 'FIVE': 5 }
 
@@ -116,9 +120,7 @@ export async function renderReviews(container, user, roleInfo, opts = {}) {
           <label>狀態</label>
           <select class="form-control" id="f-status">
             <option value="">全部</option>
-            <option value="未處理">未處理</option>
-            <option value="處理中">處理中</option>
-            <option value="已回覆">已回覆</option>
+            ${STATUSES.map(s => `<option value="${s}">${s}</option>`).join('')}
           </select>
         </div>
         <div class="filter-group">
@@ -407,9 +409,7 @@ export async function renderReviews(container, user, roleInfo, opts = {}) {
             ${isClosed
               ? `<span class="badge badge-closed">已結案 · ${fmtDate(review.closed_at)}</span>`
               : `<select class="form-control status-select" id="modal-status" style="width:auto">
-                  <option value="未處理" ${review.process_status === '未處理' ? 'selected' : ''}>未處理</option>
-                  <option value="處理中" ${review.process_status === '處理中' ? 'selected' : ''}>處理中</option>
-                  <option value="已回覆" ${review.process_status === '已回覆' ? 'selected' : ''}>已回覆</option>
+                  ${STATUSES.map(s => `<option value="${s}" ${(review.process_status ?? '未處理') === s ? 'selected' : ''}>${s}</option>`).join('')}
                 </select>`
             }
           </div>

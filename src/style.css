@@ -528,6 +528,14 @@ tbody tr { transition: background .12s; }
   background: var(--success-bg);
   color: var(--success);
 }
+.badge-pending {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+.badge-done {
+  background: var(--gray-100);
+  color: var(--gray-600);
+}
 .badge-closed {
   background: var(--gray-100);
   color: var(--gray-600);

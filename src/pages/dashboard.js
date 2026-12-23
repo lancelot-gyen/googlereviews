@@ -3,6 +3,8 @@ import { getAccessibleStores, hasGlobalAccess } from '../lib/auth.js'
 import { navigateTo } from './layout.js'
 
 const STAR_MAP = { 'ONE': 1, 'TWO': 2, 'THREE': 3, 'FOUR': 4, 'FIVE': 5 }
+// 還沒回覆的評論：n8n 已產生草稿（待回覆）、處理到一半（處理中）、或尚未經 AI 處理（未處理）
+const NEEDS_REPLY = new Set(['待回覆', '處理中', '未處理'])
 
 export async function renderDashboard(container, user, roleInfo) {
   container.innerHTML = `
@@ -134,7 +136,7 @@ async function loadDashboard(scope, brandById, filters, container, user, roleInf
 
   // ── 統計卡片 ──
   const total       = reviews.length
-  const unprocessed = reviews.filter(r => r.process_status === '未處理').length
+  const unprocessed = reviews.filter(r => NEEDS_REPLY.has(r.process_status)).length
   const replied     = reviews.filter(r => r.process_status === '已回覆').length
 
   const ratedReviews = reviews.filter(r => STAR_MAP[r.star_rating])
@@ -148,7 +150,7 @@ async function loadDashboard(scope, brandById, filters, container, user, roleInf
   for (const r of reviews) {
     const st = byStore[r.location_id] ??= { name: nameByCode[r.location_id] ?? r.branch_name, total: 0, sum: 0, count: 0, unprocessed: 0 }
     st.total++
-    if (r.process_status === '未處理') st.unprocessed++
+    if (NEEDS_REPLY.has(r.process_status)) st.unprocessed++
     if (STAR_MAP[r.star_rating]) {
       st.sum += STAR_MAP[r.star_rating]
       st.count++
@@ -179,7 +181,7 @@ async function loadDashboard(scope, brandById, filters, container, user, roleInf
         </td>
         <td>
           ${s.unprocessed > 0
-            ? `<span class="badge badge-unprocessed">⚠ ${s.unprocessed} 筆待處理</span>`
+            ? `<span class="badge badge-unprocessed">⚠ ${s.unprocessed} 筆待回覆</span>`
             : `<span class="badge badge-replied">✓ 全部處理</span>`}
         </td>
       </tr>
@@ -210,9 +212,9 @@ async function loadDashboard(scope, brandById, filters, container, user, roleInf
       </div>
       <div class="stat-card danger">
         <div class="icon-circle">⚠️</div>
-        <div class="label">⚠️ 未處理</div>
+        <div class="label">⚠️ 待回覆</div>
         <div class="value" style="color:var(--danger)">${unprocessed}</div>
-        <div class="sub">待處理（${total ? ((unprocessed/total)*100).toFixed(0) : 0}%）</div>
+        <div class="sub">尚未回覆（${total ? ((unprocessed/total)*100).toFixed(0) : 0}%）</div>
       </div>
       <div class="stat-card success">
         <div class="icon-circle">✅</div>
