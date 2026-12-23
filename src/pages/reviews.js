@@ -12,7 +12,7 @@ const STATUS_BADGE = {
   '已回覆': 'badge-replied',
   '已完成': 'badge-done',
 }
-// 待回覆、已完成由 n8n 寫入（負評有草稿待回覆／好評不需回覆）；已回覆 = 已送出至 Google
+// 待回覆、已完成由 n8n 寫入（負評待回覆／好評不需回覆）；已回覆 = 已送出至 Google
 const STATUSES = Object.keys(STATUS_BADGE)
 
 const STAR_MAP = { 'ONE': 1, 'TWO': 2, 'THREE': 3, 'FOUR': 4, 'FIVE': 5 }
@@ -332,6 +332,9 @@ export async function renderReviews(container, user, roleInfo, opts = {}) {
     const hasReplied = review.process_status === '已回覆' && review.reply_content
     const userEmail  = user?.email ?? ''
     const canReply   = roleInfo.canReply === true
+    const canDraft   = canReply && !isClosed && !hasReplied
+    // 「已完成」的好評，ai_reply 存的是 n8n 的判斷原因而不是回覆草稿；有署名的才是草稿
+    const hasDraft   = !!review.ai_reply && (review.process_status !== '已完成' || review.ai_reply.includes('敬上'))
 
     const backdrop = document.createElement('div')
     backdrop.className = 'modal-backdrop'
@@ -371,14 +374,17 @@ export async function renderReviews(container, user, roleInfo, opts = {}) {
             <div class="detail-value" style="white-space:pre-wrap;background:var(--gray-50);border-radius:6px;padding:12px;border:1px solid var(--gray-100)">${esc(review.review_content ?? '（無文字評論）')}</div>
           </div>
 
-          <!-- AI 建議回覆 -->
-          ${review.ai_reply ? `
+          <!-- AI 建議回覆：有回覆權限的人按按鈕才生成 -->
+          ${hasDraft || canDraft ? `
           <div class="detail-row">
             <div class="detail-label" style="display:flex;align-items:center;justify-content:space-between">
               <span>🤖 AI 建議回覆</span>
-              ${!isClosed && canReply ? `<button class="btn btn-secondary btn-sm" id="btn-use-ai">套用建議</button>` : ''}
+              ${canDraft ? `<span style="display:flex;gap:8px">
+                <button class="btn btn-secondary btn-sm" id="btn-gen-ai">${hasDraft ? '🔄 重新生成' : '✨ 生成 AI 回覆'}</button>
+                <button class="btn btn-secondary btn-sm" id="btn-use-ai" ${hasDraft ? '' : 'style="display:none"'}>套用建議</button>
+              </span>` : ''}
             </div>
-            <div class="ai-reply-box" id="ai-reply-text">${esc(review.ai_reply)}</div>
+            <div class="ai-reply-box" id="ai-reply-text" style="white-space:pre-wrap">${hasDraft ? esc(review.ai_reply) : '需要時按「生成 AI 回覆」，約 10～20 秒。'}</div>
           </div>
           ` : ''}
 
@@ -435,6 +441,30 @@ export async function renderReviews(container, user, roleInfo, opts = {}) {
     document.getElementById('modal-close').addEventListener('click', close)
     document.getElementById('modal-cancel').addEventListener('click', close)
     backdrop.addEventListener('click', e => { if (e.target === backdrop) close() })
+
+    // 生成 AI 回覆草稿（只存草稿，不會送到 Google）
+    const genBtn = backdrop.querySelector('#btn-gen-ai')
+    genBtn?.addEventListener('click', async () => {
+      const box = backdrop.querySelector('#ai-reply-text')
+      const useBtn = backdrop.querySelector('#btn-use-ai')
+      const label = genBtn.textContent
+      genBtn.disabled = useBtn.disabled = true
+      genBtn.textContent = '生成中…'
+      try {
+        const res = await apiPost('/api/ai-reply', { reviewId: review.review_id })
+        const result = await res.json().catch(() => ({}))
+        if (!res.ok || !result.reply) throw new Error(result.error ?? `HTTP ${res.status}`)
+        review.ai_reply = result.reply
+        box.textContent = result.reply
+        useBtn.style.display = ''
+        genBtn.textContent = '🔄 重新生成'
+        if (!result.saved) toast('草稿已生成，但沒有存檔，關閉視窗後會消失', 'error')
+      } catch (err) {
+        toast('生成失敗：' + err.message, 'error')
+        genBtn.textContent = label
+      }
+      genBtn.disabled = useBtn.disabled = false
+    })
 
     // 套用 AI 建議到回覆框
     document.getElementById('btn-use-ai')?.addEventListener('click', () => {

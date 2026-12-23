@@ -13,6 +13,9 @@
   "functions": {
     "api/ai-labels.js": {
       "maxDuration": 60
+    },
+    "api/ai-reply.js": {
+      "maxDuration": 60
     }
   }
 }

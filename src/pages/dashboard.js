@@ -3,7 +3,7 @@ import { getAccessibleStores, hasGlobalAccess } from '../lib/auth.js'
 import { navigateTo } from './layout.js'
 
 const STAR_MAP = { 'ONE': 1, 'TWO': 2, 'THREE': 3, 'FOUR': 4, 'FIVE': 5 }
-// 還沒回覆的評論：n8n 已產生草稿（待回覆）、處理到一半（處理中）、或尚未經 AI 處理（未處理）
+// 還沒回覆的評論：n8n 判斷需回覆（待回覆）、處理到一半（處理中）、或尚未經 AI 處理（未處理）
 const NEEDS_REPLY = new Set(['待回覆', '處理中', '未處理'])
 
 export async function renderDashboard(container, user, roleInfo) {
